@@ -80,13 +80,72 @@ export PYTHONDONTWRITEBYTECODE=1 PYTHONIOENCODING=utf-8 PYTHONUTF8=1
 N_OK=0; N_KO=0; N_SKIP=0; N_WARN=0
 
 lbl() { printf "%s%*s" "$1" $(( ${#1} < 22 ? 22 - ${#1} : 0 )) ""; }
-section() { printf "\n${B}== %s ==${N}\n" "$1"; }
+section() { N_WORDING=0; printf "\n${B}== %s ==${N}\n" "$1"; }
 line_ok() { printf "  %s ${G}OK${N}%s\n" "$(lbl "$1")" "${2:+ ${D}$2${N}}"; N_OK=$((N_OK + 1)); }
 line_ko() { printf "  %s ${R}KO${N}\n" "$(lbl "$1")"; N_KO=$((N_KO + 1)); }
-line_warn() { printf "  %s ${Y}!!${N} %s\n" "$(lbl "$1")" "$2"; N_WARN=$((N_WARN + 1)); }
+# show_msg <mark> <text>: "<what happened>; expected <...>" is shown on two lines
+show_msg() {
+	local a=$2 b=""
+	if [[ $a == *"; expected "* ]]; then b=${a#*"; expected "}; a=${a%%"; expected "*}; fi
+	printf "%s %s\n" "$1" "$a"
+	[ -n "$b" ] && printf "        ${G}expected:${N} %s\n" "$b"
+	return 0
+}
+line_warn() { show_msg "  $(lbl "$1") ${Y}!!${N}" "$2"; N_WARN=$((N_WARN + 1)); }
 line_skip() { printf "  %s ${D}-- %s${N}\n" "$(lbl "$1")" "$2"; N_SKIP=$((N_SKIP + 1)); }
-msg() { printf "      ${R}✗${N} %s\n" "$1"; }
+msg() { show_msg "      ${R}✗${N}" "$1"; }
+wmsg() { show_msg "      ${Y}!!${N}" "$1"; }
 note() { printf "      ${D}%s${N}\n" "$1"; }
+# tip <text>: a remark under an OK line (nothing to fix)
+tip() { printf "      ${D}· %s${N}\n" "$1"; }
+
+# distinct <messages...> → DIST: each message once. In "<test>: <message>", the
+# test does not count: the same remark on 10 tests is shown once, for the first one.
+distinct() {
+	local m k i
+	local -A at=()
+	local cnt=()
+	DIST=()
+	for m in "$@"; do
+		k="x${m#*: }"
+		i=${at["$k"]}
+		if [ -n "$i" ]; then cnt[i]=$((cnt[i] + 1))
+		else at["$k"]=${#DIST[@]}; DIST+=("$m"); cnt+=(0); fi
+	done
+	for i in "${!DIST[@]}"; do
+		[ "${cnt[i]}" -eq 0 ] && continue
+		m=${DIST[i]}; k=" (same thing in ${cnt[i]} other test(s))"
+		if [[ $m == *"; expected "* ]]; then DIST[i]="${m%%"; expected "*}$k; expected ${m#*"; expected "}"
+		else DIST[i]+=$k; fi
+	done
+}
+# show_warns <label>: "!!" line(s) of T_WARNS
+show_warns() {
+	local m
+	distinct "${T_WARNS[@]}"
+	line_warn "$1" "${DIST[0]}"
+	for m in "${DIST[@]:1:4}"; do wmsg "$m"; done
+	[ ${#DIST[@]} -gt 5 ] && note "… (${#DIST[@]} warnings in total)"
+	return 0
+}
+# show_free: remarks of T_FREE under an OK line. A different wording is shown only
+# twice per exercise: it is allowed, one or two examples are enough.
+N_WORDING=0
+show_free() {
+	local m i=0
+	[ ${#T_FREE[@]} -eq 0 ] && return 0
+	distinct "${T_FREE[@]}"
+	for m in "${DIST[@]}"; do
+		if [[ $m == *"not the text of the example"* ]]; then
+			[ $N_WORDING -ge 2 ] && continue
+			N_WORDING=$((N_WORDING + 1))
+		fi
+		tip "$m"
+		i=$((i + 1))
+		[ $i -ge 2 ] && break
+	done
+	return 0
+}
 
 # Exercises to test
 EXS=(0 1 2)
@@ -127,7 +186,7 @@ import traceback
 ROOT = os.path.realpath(os.environ.get("PT_ROOT", "."))
 
 
-def short(s, n=70):
+def short(s, n=100):
     out = ""
     for c in s:
         if c == "\n":
@@ -142,6 +201,89 @@ def short(s, n=70):
             out += c
     return out if len(out) <= n else out[:n] + "…"
 
+def around(s, i, n=100):
+    """s on one line; when it is long, only the part around its character i"""
+    if len(s) <= n or i < n * 2 // 3:
+        return short(s, n)
+    return "…" + short(s[i - n // 3:], n)
+
+
+def two(got, exp, n=100):
+    """(got, exp), both cut around their first difference so that it is visible"""
+    i = 0
+    while i < min(len(got), len(exp)) and got[i] == exp[i]:
+        i += 1
+    return around(got, i, n), around(exp, i, n)
+
+
+def line_diff(exp, got):
+    """first difference between two texts, in plain words ("" if there is none)"""
+    if exp == got:
+        return ""
+    if not got:
+        return 'prints nothing; expected "%s"' % short(exp)
+    el, gl = exp.splitlines(keepends=True), got.splitlines(keepends=True)
+    i = 0
+    while i < len(el) and i < len(gl) and el[i] == gl[i]:
+        i += 1
+    at = "line %d: " % (i + 1)
+    if i >= len(gl):
+        return 'the output stops after line %d; expected one more line: "%s"' \
+            % (i, short(el[i].rstrip("\n")))
+    if i >= len(el):
+        if not "".join(gl[i:]).strip():
+            return "extra blank line at the end (line %d)" % (i + 1)
+        return 'extra output at the end, line %d: "%s"' % (i + 1, short("".join(gl[i:])))
+    g, e = gl[i].rstrip("\r\n"), el[i].rstrip("\r\n")
+    if g == e:
+        if gl[i] == g:
+            return at + 'no newline at the end of "%s"' % around(g, len(g))
+        if el[i] == e:
+            return at + 'extra newline after "%s"' % around(g, len(g))
+        return at + "the line endings differ (\\r\\n / \\n)"
+    if not g.strip() and i + 1 < len(gl) and gl[i + 1] == el[i]:
+        return at + 'extra blank line before "%s"' % short(e)
+    if not e.strip() and i + 1 < len(el) and el[i + 1] == gl[i]:
+        return at + 'missing blank line before "%s"' % short(g)
+    if g and e.startswith(g) and g[-1] in " :":
+        return at + 'stops after "%s"; expected "%s" right after it, on the same line' \
+            % (around(g, len(g)), short(e[len(g):]))
+    why = ""
+    if g.split() == e.split():
+        why = " (only the spaces differ)"
+    elif g.lower() == e.lower():
+        why = " (only the capital letters differ)"
+    a, b = two(g, e)
+    return at + '"%s"; expected "%s"%s' % (a, b, why)
+
+
+def loose(line):
+    """a line without its layout: spaces, capital letters, typographic quotes"""
+    line = line.replace("\u2019", "'").replace("\u2018", "'")
+    return "".join(line.split()).lower()
+
+
+def example_diff(exp, got):
+    """first difference with an example output whose wording is free: the
+    layout (blank lines, spaces, line breaks, capital letters) does not count"""
+    if loose(exp) == loose(got):
+        return ""
+    el = [x.strip() for x in exp.splitlines() if x.strip()]
+    gl = [x.strip() for x in got.splitlines() if x.strip()]
+    i = j = 0
+    while i < len(el) and j < len(gl):
+        e, g = loose(el[i]), loose(gl[j])
+        if e != g and j + 1 < len(gl) and e == g + loose(gl[j + 1]):
+            j += 1      # the same text on two lines (input() prompt)
+        elif e != g and i + 1 < len(el) and g == e + loose(el[i + 1]):
+            i += 1
+        elif e != g:
+            return '"%s" / example: "%s"' % two(gl[j], el[i])
+        i, j = i + 1, j + 1
+    if i < len(el):
+        return 'no line like "%s"' % short(el[i])
+    return 'extra line "%s"' % short(gl[j]) if j < len(gl) else ""
+
 
 def summary(e):
     loc = ""
@@ -149,7 +291,7 @@ def summary(e):
         if os.path.realpath(fr.filename).startswith(ROOT + os.sep):
             loc = "%s:%s" % (os.path.basename(fr.filename), fr.lineno)
             break
-    m = short(str(e), 90)
+    m = short(str(e), 160)
     s = type(e).__name__ + (": " + m if m else "")
     return s + (" (" + loc + ")" if loc else "")
 
@@ -501,7 +643,7 @@ def words(label, desc, e, *alts):
     if any(a.lower() in m.lower() for a in alts):
         emit("T", label)
     else:
-        emit("F", label, '%s: error "%s" does not contain "%s"'
+        emit("F", label, '%s: the error says "%s"; expected a clear message with "%s"'
              % (desc, short(m, 90), '" or "'.join(alts)))
 
 
@@ -531,7 +673,7 @@ def fields(label, cls, names):
     emit("T", label)
     extra = [n for n in have if n not in want]
     if extra:
-        emit("F", "~%s fields" % cls.__name__, "%s has fields that are not in the subject: %s"
+        emit("N", label, "%s has extra fields, not asked by the subject: %s"
              % (cls.__name__, ", ".join(extra)))
 
 
@@ -540,7 +682,7 @@ def enum_values(label, en, values):
     if sorted(got) == sorted(values):
         emit("T", label)
     elif sorted(g.lower() for g in got) == sorted(values):
-        emit("F", "~enum values", "%s values: %s; the subject shows lowercase values (%s)"
+        emit("F", "~enum values", "%s values: %s; expected the lowercase values of the subject: %s"
              % (en.__name__, ", ".join(got), ", ".join(values)))
     else:
         emit("F", label, "%s values: %s; expected %s"
@@ -617,8 +759,61 @@ elif python3 -m mypy --version > /dev/null 2>&1; then MYPY=(python3 -m mypy); fi
 WORK="$TMP/work"
 mkdir -p "$WORK"
 tar -C "$DIR" --exclude=.git --exclude=__pycache__ --exclude=.mypy_cache \
-	--exclude=venv --exclude=.venv -cf - . | tar -C "$WORK" -xf -
+	--exclude=venv --exclude=.venv -cf - . | tar -C "$WORK" -xmf -
 export PT_ROOT="$WORK" PT_EXC="$TMP/exc" PT_RES="$TMP/res"
+
+# ------------------------- What is really submitted ------------------------- #
+# Only what is (or could be) in your repository matters: files that git ignores
+# are never reported. Outside a git repository, your .gitignore files are used.
+HAS_GIT=0; IN_GIT=0
+command -v git > /dev/null 2>&1 && HAS_GIT=1
+[ $HAS_GIT -eq 1 ] && git -C "$DIR" rev-parse --is-inside-work-tree > /dev/null 2>&1 && IN_GIT=1
+# tracked <path>: is it committed (or added)?
+tracked() { [ $IN_GIT -eq 1 ] && [ -n "$(git -C "$DIR" ls-files -- "$1" 2>/dev/null | head -1)" ]; }
+# ignored <path>: does a .gitignore exclude it?
+ignored() {
+	local g
+	[ $HAS_GIT -eq 1 ] || return 1
+	if [ $IN_GIT -eq 1 ]; then git -C "$DIR" check-ignore -q -- "$1" 2>/dev/null; return; fi
+	if [ ! -d "$TMP/ignore/.git" ]; then
+		mkdir -p "$TMP/ignore"
+		git -C "$TMP/ignore" init -q > /dev/null 2>&1 || return 1
+		while IFS= read -r g; do
+			mkdir -p "$TMP/ignore/$(dirname "$g")" && cp "$DIR/$g" "$TMP/ignore/$g"
+		done < <(cd "$DIR" && find . -name .git -prune -o -name .gitignore -type f -print 2>/dev/null)
+	fi
+	git -C "$TMP/ignore" -c core.excludesFile=/dev/null check-ignore -q -- "$1" 2>/dev/null
+}
+# extra_line <files...>: "files" line, with the files that the subject does not ask for
+extra_line() {
+	local f bad=() later=()
+	for f in "$@"; do
+		if tracked "$f"; then bad+=("$f")
+		elif ! ignored "$f"; then later+=("$f"); fi
+	done
+	if [ ${#bad[@]} -eq 0 ]; then line_ok "files" "(only the requested files)"
+	else
+		line_warn "files" "${#bad[@]} file(s) committed in git but not requested by the subject:"
+		for f in "${bad[@]:0:8}"; do note "$f"; done
+		[ ${#bad[@]} -gt 8 ] && note "… (${#bad[@]} files in total)"
+		note "git rm --cached ${bad[0]}   (\"submit only the files requested\")"
+	fi
+	if [ ${#later[@]} -gt 0 ]; then
+		[ ${#later[@]} -gt 5 ] && later=("${later[@]:0:5}" "… (${#later[@]} in total)")
+		tip "not requested by the subject, do not push: ${later[*]}"
+	fi
+	return 0
+}
+# caches_line: __pycache__ / .mypy_cache are normal on your disk, not in git
+caches_line() {
+	local c
+	[ $IN_GIT -eq 1 ] || return 0
+	mapfile -t c < <(git -C "$DIR" -c core.quotePath=false ls-files 2>/dev/null \
+		| grep -oE '^(.*/)?(__pycache__|\.mypy_cache)/' | sort -u)
+	[ ${#c[@]} -eq 0 ] && return 0
+	line_warn "caches" "cache folder(s) committed in git: ${c[*]:0:5}"
+	note "git rm -r --cached ${c[0]}   then add __pycache__/ and .mypy_cache/ to .gitignore"
+}
 
 # ----------------------------- Execution tools ------------------------------ #
 # run_py <stdin file> <pt.py arguments...> → RC, $TMP/out, $TMP/err, EXC
@@ -647,16 +842,21 @@ snippet() { IFS= read -r -d '' "$1" || true; }
 # One report line (labels starting with "~" are only warnings)
 exec_line() {
 	local l=$1 cnt=$2 f=$3 nt=$4 m i=0 fl
-	if [ -z "$f" ]; then line_ok "${l#\~}" "($cnt tests)"; return; fi
+	if [ -z "$f" ]; then
+		line_ok "${l#\~}" "($cnt tests)"
+		[ -n "$nt" ] && while IFS= read -r m; do [[ $m == *" extra fields"* ]] && tip "$m"; done <<< "${nt%$'\n'}"
+		return
+	fi
 	mapfile -t fl <<< "${f%$'\n'}"
 	if [ "${l:0:1}" = "~" ]; then
-		line_warn "${l:1}" "${fl[0]}"
-		for m in "${fl[@]:1:5}"; do note "$m"; done
+		distinct "${fl[@]}"
+		line_warn "${l:1}" "${DIST[0]}"
+		for m in "${DIST[@]:1:5}"; do wmsg "$m"; done
 	else
 		line_ko "$l"
 		for m in "${fl[@]}"; do
 			i=$((i + 1))
-			if [ $i -gt 6 ]; then msg "… (${#fl[@]} errors in total)"; break; fi
+			if [ $i -gt 6 ]; then note "… (${#fl[@]} errors in total)"; break; fi
 			msg "$m"
 		done
 		[[ $f == *", ...)"* ]] && note "(\"...\" = the other fields have valid values, like in the subject's example)"
@@ -710,8 +910,8 @@ flake8_line() {
 	if [ -z "$out" ]; then line_ok "flake8"
 	else
 		line_ko "flake8"
-		head -4 <<< "$out" | cut -c1-120 | while IFS= read -r l; do msg "$l"; done
-		[ "$(wc -l <<< "$out")" -gt 4 ] && msg "… ($(wc -l <<< "$out") errors in total)"
+		head -4 <<< "$out" | cut -c1-220 | while IFS= read -r l; do msg "$l"; done
+		[ "$(wc -l <<< "$out")" -gt 4 ] && note "… ($(wc -l <<< "$out") errors in total)"
 	fi
 }
 
@@ -726,8 +926,8 @@ mypy_line() {
 	if [ -z "$out" ]; then line_ok "mypy"
 	else
 		line_ko "mypy"
-		head -4 <<< "$out" | cut -c1-120 | while IFS= read -r l; do msg "$l"; done
-		[ "$(wc -l <<< "$out")" -gt 4 ] && msg "… ($(wc -l <<< "$out") errors in total)"
+		head -4 <<< "$out" | cut -c1-220 | while IFS= read -r l; do msg "$l"; done
+		[ "$(wc -l <<< "$out")" -gt 4 ] && note "… ($(wc -l <<< "$out") errors in total)"
 	fi
 }
 
@@ -745,7 +945,7 @@ hints_line() {
 	else
 		line_ko "type hints"
 		for a in "${m[@]:0:5}"; do msg "$a"; done
-		[ ${#m[@]} -gt 5 ] && msg "… (${#m[@]} missing in total)"
+		[ ${#m[@]} -gt 5 ] && note "… (${#m[@]} missing in total)"
 	fi
 }
 
@@ -802,14 +1002,11 @@ static_checks() {
 		if [ $HAS_MAIN -eq 1 ]; then line_ok "main()"
 		else line_ko "main()"; msg "$base: no main() function (\"Include a main() function that ...\")"; fi
 	fi
+	line_ok "main guard"
 	if [ ${#top[@]} -gt 0 ]; then
-		line_warn "main guard" "code runs when the file is imported: ${top[0]}"
-		note "put the call in an if __name__ == \"__main__\": block"
+		tip "code runs when the file is imported, ${top[0]}: if __name__ == \"__main__\": would avoid it (not required)"
 	elif [ $main -eq 0 ]; then
-		line_warn "main guard" "no if __name__ == \"__main__\": block in $base"
-		note "python3 $base should run the demonstration (not required by the subject)"
-	else
-		line_ok "main guard"
+		tip "no if __name__ == \"__main__\": block (not required)"
 	fi
 }
 
@@ -823,9 +1020,9 @@ pydantic_api() {
 			V1IMPORT) bad+=("line $a: import of $b (Pydantic v1 API)") ;;
 			V1DECO) bad+=("line $a: @$b is the deprecated Pydantic v1 decorator (use @model_validator / @field_validator)") ;;
 			V1KW) bad+=("line $a: Field($b=...) does not exist in Pydantic v2") ;;
-			OLDKW) old+=("line $a: Field($b=...) is deprecated in v2 (use min_length / max_length)") ;;
-			V1METH) old+=("line $a: .$b() is a deprecated v1 method (v2: model_dump(), model_validate(), ...)") ;;
-			CONFIG) old+=("line $a: class Config in $b is v1 style (v2: model_config = ConfigDict(...))") ;;
+			OLDKW) old+=("line $a: Field($b=...) is deprecated in Pydantic v2; expected min_length / max_length") ;;
+			V1METH) old+=("line $a: .$b() is a deprecated v1 method; expected the v2 one (model_dump(), model_validate(), ...)") ;;
+			CONFIG) old+=("line $a: class Config in $b is deprecated in v2; expected model_config = ConfigDict(...)") ;;
 			MV) mv+=("$b") ;;
 			FIELD) nfield=$((nfield + 1)) ;;
 		esac
@@ -837,9 +1034,9 @@ pydantic_api() {
 	fi
 	if [ ${#old[@]} -gt 0 ]; then
 		line_warn "deprecated APIs" "$base:${old[0]}"
-		for a in "${old[@]:1:4}"; do note "$base:$a"; done
+		for a in "${old[@]:1:4}"; do wmsg "$base:$a"; done
 	fi
-	[ $nfield -eq 0 ] && line_warn "Field()" "$base never uses Field(...) (the subject's way to add constraints)"
+	[ $nfield -eq 0 ] && line_warn "Field()" "$base never uses Field(...); expected it for the limits of the fields (min_length, ge, le...)"
 	if [ "$need_mv" = 1 ]; then
 		if [ ${#mv[@]} -eq 0 ]; then
 			line_ko "model_validator"
@@ -847,14 +1044,14 @@ pydantic_api() {
 		elif [[ " ${mv[*]} " == *" after "* ]]; then
 			line_ok "model_validator" "(mode='after')"
 		else
-			line_warn "model_validator" "@model_validator without mode='after' (mode: ${mv[0]}); the subject asks for mode='after'"
+			line_warn "model_validator" "@model_validator with mode ${mv[0]}; expected mode='after'"
 		fi
 	fi
 }
 
 # demo_check <exercise dir> <file> <texts of the example...>
 # Runs the file, then looks for the texts of the subject's example in its output
-# (a missing text is only a warning: the wording of the example is free)
+# (a missing text is only a remark: the wording of the example is free)
 demo_check() {
 	local ex=$1 f=$2 s miss=() last
 	shift 2
@@ -875,8 +1072,8 @@ demo_check() {
 		if [ "$HAS_MAIN" = 1 ]; then
 			run_py /dev/null call "$WORK/$ex/$f" main
 			if [ $RC -eq 0 ] && [ -s "$TMP/out" ]; then
-				line_warn "demo run" "python3 $f prints nothing: main() is never called"
-				note "add: if __name__ == \"__main__\": main()  (the next checks use the output of main())"
+				line_warn "demo run" "python3 $f prints nothing: main() is never called; expected if __name__ == \"__main__\": main()"
+				note "(the next checks use the output of main())"
 			else
 				line_ko "demo run"; msg "python3 $f prints nothing, and main() ${EXC:+raises $EXC}${EXC:-prints nothing}"
 				return
@@ -890,19 +1087,17 @@ demo_check() {
 	fi
 	for s in "$@"; do grep -qiF -- "$s" "$TMP/out" || miss+=("\"$s\""); done
 	if [ ${#miss[@]} -gt 0 ]; then
-		line_warn "demo output" "differs from the subject's example: no ${miss[*]:0:3}"
-		[ ${#miss[@]} -gt 3 ] && note "also missing: ${miss[*]:3}"
-		note "(only an example: check by hand that your output shows the same information)"
+		line_ok "demo output" "(runs, prints the demonstration)"
+		tip "not the text of the example (allowed), missing: ${miss[*]:0:4}$([ ${#miss[@]} -gt 4 ] && echo " …")"
 	else
 		line_ok "demo output" "(same texts as the subject's example)"
 	fi
 	DEMO_OUT=$(cat "$TMP/out")
 	if grep -qE 'validation errors? for|\[type=|errors\.pydantic\.dev' "$TMP/out"; then
-		line_warn "error display" "prints the whole ValidationError; the example shows only its message"
-		note "e.g. error.errors()[0][\"msg\"]"
+		tip "prints the whole ValidationError; the example only its message: error.errors()[0][\"msg\"]"
 	fi
 	if grep -qE '(ContactType|Rank)\.[A-Za-z]' "$TMP/out"; then
-		line_warn "enum display" "prints the enum member ($(grep -oE '(ContactType|Rank)\.[A-Za-z_]+' "$TMP/out" | head -1)); the example shows its value"
+		tip "prints the enum member ($(grep -oE '(ContactType|Rank)\.[A-Za-z_]+' "$TMP/out" | head -1)); the example its value (.value)"
 	fi
 	if grep -q 'PydanticDeprecated' "$TMP/err"; then
 		line_warn "deprecations" "$(grep -m1 'PydanticDeprecated' "$TMP/err" | cut -c1-110)"
@@ -1156,7 +1351,7 @@ L = "rule: telepathic"
 for n in (1, 2):
     e = ko(L, A, B, contact_type=TELE, witness_count=n)
     words(W, what(A, dict(contact_type=TELE, witness_count=n)), e,
-          "Telepathic contact requires at least 3 witnesses")
+          "witness", "telepathic")
 for n in (3, 4, 100):
     ok(L, A, B, contact_type=TELE, witness_count=n)
 for t in (RADIO, VISUAL):
@@ -1410,7 +1605,7 @@ for crew in ([mk(LIEUT), mk(OFFICER)], [mk(OFFICER)], [mk(CADET), mk(CADET)],
              [mk(LIEUT), mk(LIEUT), mk(OFFICER), mk(CADET)]):
     e = ko(L, SM, B, crew=crew)
     words(W, what(SM, dict(crew=crew)), e,
-          "Mission must have at least one Commander or Captain")
+          "commander", "captain")
 for crew in ([mk(CMDR)], [mk(CAPT)], [mk(OFFICER), mk(CAPT)], [mk(CADET), mk(CMDR)],
              [mk(CMDR), mk(CAPT)]):
     ok(L, SM, B, crew=crew)
@@ -1459,7 +1654,7 @@ if wanted 2; then
 				"Budget:" "Crew size:" "Crew members:" "Expected validation error" \
 				"Mission must have at least one Commander or Captain"
 			if [ -n "$DEMO_OUT" ] && ! grep -qE '^ *- .+ \(.+\) - .+' <<< "$DEMO_OUT"; then
-				line_warn "crew lines" "no crew line like \"- Sarah Connor (commander) - Mission Command\""
+				tip "the example lists the crew like this: \"- Sarah Connor (commander) - Mission Command\""
 			fi
 		else
 			line_skip "runtime tests" "$PYD_MSG"
@@ -1473,23 +1668,20 @@ if [ ${#WANTED[@]} -eq 0 ]; then
 	declare -A EXPECTED=(
 		[ex0/space_station.py]=1 [ex1/alien_contact.py]=1 [ex2/space_crew.py]=1
 	)
-	extra=""
+	extra=()
 	while IFS= read -r f; do
 		f=${f#./}
-		[ -n "${EXPECTED[$f]}" ] || extra+="$f "
+		[ -n "${EXPECTED[$f]}" ] || extra+=("$f")
 	done < <(cd "$DIR" && find ./ex[0-9]* -type f ! -path '*/__pycache__/*' ! -path '*/.mypy_cache/*' 2>/dev/null | sort)
-	if [ -z "$extra" ]; then line_ok "files" "(only the requested files)"
-	else
-		line_warn "files" "files that are not requested (\"return only the files requested\"):"
-		note "$extra"
-	fi
-	if [ -n "$(cd "$DIR" && find . -name __pycache__ -o -name .mypy_cache 2>/dev/null | head -1)" ]; then
-		line_warn "caches" "__pycache__ / .mypy_cache folders found: do not push them"
-	fi
+	extra_line "${extra[@]}"
+	caches_line
 	venvs=$(cd "$DIR" && find . -maxdepth 3 -name pyvenv.cfg 2>/dev/null | sed 's|^\./||; s|/pyvenv.cfg$||' | tr '\n' ' ')
-	if [ -n "$venvs" ]; then
-		line_warn "venv" "virtual environment in your folder: ${venvs% } (do not push it)"
-	fi
+	for f in $venvs; do
+		if tracked "$f"; then
+			line_warn "venv" "virtual environment committed in git: $f"
+			note "git rm -r --cached $f   then add it to .gitignore"
+		elif ! ignored "$f"; then tip "virtual environment not excluded by a .gitignore, do not push it: $f"; fi
+	done
 fi
 
 printf "\n${B}Result:${N} ${G}%d OK${N}, ${R}%d KO${N}, ${Y}%d warning(s)${N}, ${D}%d skipped${N}\n" \

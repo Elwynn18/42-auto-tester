@@ -81,13 +81,72 @@ export PYTHONDONTWRITEBYTECODE=1 PYTHONIOENCODING=utf-8 PYTHONUTF8=1
 N_OK=0; N_KO=0; N_SKIP=0; N_WARN=0
 
 lbl() { printf "%s%*s" "$1" $(( ${#1} < 22 ? 22 - ${#1} : 0 )) ""; }
-section() { printf "\n${B}== %s ==${N}\n" "$1"; }
+section() { N_WORDING=0; printf "\n${B}== %s ==${N}\n" "$1"; }
 line_ok() { printf "  %s ${G}OK${N}%s\n" "$(lbl "$1")" "${2:+ ${D}$2${N}}"; N_OK=$((N_OK + 1)); }
 line_ko() { printf "  %s ${R}KO${N}\n" "$(lbl "$1")"; N_KO=$((N_KO + 1)); }
-line_warn() { printf "  %s ${Y}!!${N} %s\n" "$(lbl "$1")" "$2"; N_WARN=$((N_WARN + 1)); }
+# show_msg <mark> <text>: "<what happened>; expected <...>" is shown on two lines
+show_msg() {
+	local a=$2 b=""
+	if [[ $a == *"; expected "* ]]; then b=${a#*"; expected "}; a=${a%%"; expected "*}; fi
+	printf "%s %s\n" "$1" "$a"
+	[ -n "$b" ] && printf "        ${G}expected:${N} %s\n" "$b"
+	return 0
+}
+line_warn() { show_msg "  $(lbl "$1") ${Y}!!${N}" "$2"; N_WARN=$((N_WARN + 1)); }
 line_skip() { printf "  %s ${D}-- %s${N}\n" "$(lbl "$1")" "$2"; N_SKIP=$((N_SKIP + 1)); }
-msg() { printf "      ${R}✗${N} %s\n" "$1"; }
+msg() { show_msg "      ${R}✗${N}" "$1"; }
+wmsg() { show_msg "      ${Y}!!${N}" "$1"; }
 note() { printf "      ${D}%s${N}\n" "$1"; }
+# tip <text>: a remark under an OK line (nothing to fix)
+tip() { printf "      ${D}· %s${N}\n" "$1"; }
+
+# distinct <messages...> → DIST: each message once. In "<test>: <message>", the
+# test does not count: the same remark on 10 tests is shown once, for the first one.
+distinct() {
+	local m k i
+	local -A at=()
+	local cnt=()
+	DIST=()
+	for m in "$@"; do
+		k="x${m#*: }"
+		i=${at["$k"]}
+		if [ -n "$i" ]; then cnt[i]=$((cnt[i] + 1))
+		else at["$k"]=${#DIST[@]}; DIST+=("$m"); cnt+=(0); fi
+	done
+	for i in "${!DIST[@]}"; do
+		[ "${cnt[i]}" -eq 0 ] && continue
+		m=${DIST[i]}; k=" (same thing in ${cnt[i]} other test(s))"
+		if [[ $m == *"; expected "* ]]; then DIST[i]="${m%%"; expected "*}$k; expected ${m#*"; expected "}"
+		else DIST[i]+=$k; fi
+	done
+}
+# show_warns <label>: "!!" line(s) of T_WARNS
+show_warns() {
+	local m
+	distinct "${T_WARNS[@]}"
+	line_warn "$1" "${DIST[0]}"
+	for m in "${DIST[@]:1:4}"; do wmsg "$m"; done
+	[ ${#DIST[@]} -gt 5 ] && note "… (${#DIST[@]} warnings in total)"
+	return 0
+}
+# show_free: remarks of T_FREE under an OK line. A different wording is shown only
+# twice per exercise: it is allowed, one or two examples are enough.
+N_WORDING=0
+show_free() {
+	local m i=0
+	[ ${#T_FREE[@]} -eq 0 ] && return 0
+	distinct "${T_FREE[@]}"
+	for m in "${DIST[@]}"; do
+		if [[ $m == *"not the text of the example"* ]]; then
+			[ $N_WORDING -ge 2 ] && continue
+			N_WORDING=$((N_WORDING + 1))
+		fi
+		tip "$m"
+		i=$((i + 1))
+		[ $i -ge 2 ] && break
+	done
+	return 0
+}
 
 # Exercises to test
 EXS=(0 1 2 3 4 5 6)
@@ -125,7 +184,7 @@ ROOT = os.path.realpath(os.environ.get("PT_ROOT", "."))
 MAX_OUT = 2000000
 
 
-def short(s, n=70):
+def short(s, n=100):
     out = ""
     for c in s:
         if c == "\n":
@@ -147,7 +206,7 @@ def summary(e):
         if os.path.realpath(fr.filename).startswith(ROOT + os.sep):
             loc = "%s:%s" % (os.path.basename(fr.filename), fr.lineno)
             break
-    m = short(str(e), 90)
+    m = short(str(e), 160)
     s = type(e).__name__ + (": " + m if m else "")
     return s + (" (" + loc + ")" if loc else "")
 
@@ -444,7 +503,8 @@ PT="$TMP/pt.py"
 # ck.py <exercise> <output file> <stdin file> [program args]
 # Prints one line per result:
 #   KO <text>    : something the subject requires is wrong
-#   WARN <text>  : differs from the subject's example (wording, format)
+#   WARN <text>  : something to check or to fix
+#   FREE <text>  : other wording or format than the example (allowed)
 #   NOTE <text>  : extra explanation for a KO
 #   STAT <text>  : data used by the tester (randomness, ...)
 cat > "$TMP/ck.py" <<'EOF'
@@ -457,7 +517,7 @@ from collections import Counter
 KOS = []
 
 
-def short(s, n=70):
+def short(s, n=100):
     out = ""
     for c in s:
         if c == "\n":
@@ -472,6 +532,89 @@ def short(s, n=70):
             out += c
     return out if len(out) <= n else out[:n] + "…"
 
+def around(s, i, n=100):
+    """s on one line; when it is long, only the part around its character i"""
+    if len(s) <= n or i < n * 2 // 3:
+        return short(s, n)
+    return "…" + short(s[i - n // 3:], n)
+
+
+def two(got, exp, n=100):
+    """(got, exp), both cut around their first difference so that it is visible"""
+    i = 0
+    while i < min(len(got), len(exp)) and got[i] == exp[i]:
+        i += 1
+    return around(got, i, n), around(exp, i, n)
+
+
+def line_diff(exp, got):
+    """first difference between two texts, in plain words ("" if there is none)"""
+    if exp == got:
+        return ""
+    if not got:
+        return 'prints nothing; expected "%s"' % short(exp)
+    el, gl = exp.splitlines(keepends=True), got.splitlines(keepends=True)
+    i = 0
+    while i < len(el) and i < len(gl) and el[i] == gl[i]:
+        i += 1
+    at = "line %d: " % (i + 1)
+    if i >= len(gl):
+        return 'the output stops after line %d; expected one more line: "%s"' \
+            % (i, short(el[i].rstrip("\n")))
+    if i >= len(el):
+        if not "".join(gl[i:]).strip():
+            return "extra blank line at the end (line %d)" % (i + 1)
+        return 'extra output at the end, line %d: "%s"' % (i + 1, short("".join(gl[i:])))
+    g, e = gl[i].rstrip("\r\n"), el[i].rstrip("\r\n")
+    if g == e:
+        if gl[i] == g:
+            return at + 'no newline at the end of "%s"' % around(g, len(g))
+        if el[i] == e:
+            return at + 'extra newline after "%s"' % around(g, len(g))
+        return at + "the line endings differ (\\r\\n / \\n)"
+    if not g.strip() and i + 1 < len(gl) and gl[i + 1] == el[i]:
+        return at + 'extra blank line before "%s"' % short(e)
+    if not e.strip() and i + 1 < len(el) and el[i + 1] == gl[i]:
+        return at + 'missing blank line before "%s"' % short(g)
+    if g and e.startswith(g) and g[-1] in " :":
+        return at + 'stops after "%s"; expected "%s" right after it, on the same line' \
+            % (around(g, len(g)), short(e[len(g):]))
+    why = ""
+    if g.split() == e.split():
+        why = " (only the spaces differ)"
+    elif g.lower() == e.lower():
+        why = " (only the capital letters differ)"
+    a, b = two(g, e)
+    return at + '"%s"; expected "%s"%s' % (a, b, why)
+
+
+def loose(line):
+    """a line without its layout: spaces, capital letters, typographic quotes"""
+    line = line.replace("\u2019", "'").replace("\u2018", "'")
+    return "".join(line.split()).lower()
+
+
+def example_diff(exp, got):
+    """first difference with an example output whose wording is free: the
+    layout (blank lines, spaces, line breaks, capital letters) does not count"""
+    if loose(exp) == loose(got):
+        return ""
+    el = [x.strip() for x in exp.splitlines() if x.strip()]
+    gl = [x.strip() for x in got.splitlines() if x.strip()]
+    i = j = 0
+    while i < len(el) and j < len(gl):
+        e, g = loose(el[i]), loose(gl[j])
+        if e != g and j + 1 < len(gl) and e == g + loose(gl[j + 1]):
+            j += 1      # the same text on two lines (input() prompt)
+        elif e != g and i + 1 < len(el) and g == e + loose(el[i + 1]):
+            i += 1
+        elif e != g:
+            return '"%s" / example: "%s"' % two(gl[j], el[i])
+        i, j = i + 1, j + 1
+    if i < len(el):
+        return 'no line like "%s"' % short(el[i])
+    return 'extra line "%s"' % short(gl[j]) if j < len(gl) else ""
+
 
 def say(kind, text):
     print(kind, text.replace("\n", " "))
@@ -482,42 +625,15 @@ def ko(text):
     say("KO", text)
 
 
-def clip(line, col):
-    """The part of a long line around the column col."""
-    if col > 40 and len(line) > 70:
-        return short("…" + line[col - 25:])
-    return short(line)
-
-
-def first_diff(exp, got):
-    el, gl = exp.splitlines(), got.splitlines()
-    i = 0
-    while i < len(el) and i < len(gl) and el[i] == gl[i]:
-        i += 1
-    if not got:
-        return 'prints nothing; expected "%s"' % short(exp)
-    if i >= len(gl) and i >= len(el):
-        return "only the line endings differ"
-    if i >= len(gl):
-        return 'output stops after line %d; expected next: "%s"' \
-            % (i, short(el[i]))
-    if i >= len(el):
-        return 'extra output at line %d: "%s"' % (i + 1, short(gl[i]))
-    c = 0
-    while c < len(gl[i]) and c < len(el[i]) and gl[i][c] == el[i][c]:
-        c += 1
-    return 'line %d: "%s"; expected "%s"' % (i + 1, clip(gl[i], c),
-                                             clip(el[i], c))
-
-
 def compare(exp, got):
-    """Exact output of the example: NOTE after a KO, WARN otherwise."""
-    if exp != got:
-        d = first_diff(exp, got)
-        if KOS:
-            say("NOTE", "first difference with the subject's format: " + d)
-        else:
-            say("WARN", "differs from the subject's example: " + d)
+    """Difference with the example: detail of a KO (NOTE), or remark (FREE)."""
+    if KOS:
+        d = line_diff(exp, got)
+        if d:
+            say("NOTE", "first difference with the example: " + d)
+    elif example_diff(exp, got):
+        say("FREE", "not the text of the example (allowed): "
+            + example_diff(exp, got))
 
 
 PH = {"SET": r"(\{.*\}|set\(\))", "LIST": r"\[.*\]", "DICT": r"\{.*\}",
@@ -527,26 +643,23 @@ PH = {"SET": r"(\{.*\}|set\(\))", "LIST": r"\[.*\]", "DICT": r"\{.*\}",
 
 def shape(lines, templates):
     """Lines must look like the templates (SET, LIST, NAME... = any value)."""
+    lines = [x.strip() for x in lines if x.strip()]
+    templates = [t for t in templates if t]
     for i, t in enumerate(templates):
         rx = re.escape(t)
         for k, v in PH.items():
             rx = rx.replace(k, v)
-        if i >= len(lines):
-            m = 'output stops after line %d; expected a line like "%s"' \
-                % (i, t)
-        elif not re.fullmatch(rx, lines[i]):
-            m = 'line %d: "%s"; expected a line like "%s"' \
-                % (i + 1, short(lines[i]), t)
-        else:
+        if i < len(lines) and re.fullmatch(rx, lines[i], re.I):
             continue
-        if KOS:
-            say("NOTE", "first difference with the subject's format: " + m)
+        if i >= len(lines):
+            m = 'no line like "%s"' % t
         else:
-            say("WARN", "format differs from the subject's example: " + m)
+            m = '"%s" / example: "%s"' % (short(lines[i]), t)
+        if KOS:
+            say("NOTE", "first difference with the example: " + m)
+        else:
+            say("FREE", "not the text of the example (allowed): " + m)
         return
-    if len(lines) > len(templates):
-        say("WARN", 'extra output at line %d: "%s"'
-            % (len(templates) + 1, short(lines[len(templates)])))
 
 
 def literal(line, kinds):
@@ -617,13 +730,13 @@ def ck_ex0(out, inp, args):
                                         and str(i + 1) in lines[pos]):
             pos += 1
         if pos >= len(lines):
-            ko('argument %d "%s" not displayed (expected "Argument %d: %s",'
-               ' in order)' % (i + 1, short(a, 30), i + 1, short(a, 30)))
+            ko('argument %d "%s" not displayed; expected "Argument %d: %s",'
+               ' in order' % (i + 1, short(a, 30), i + 1, short(a, 30)))
             break
         pos += 1
     if not any("total" in x.lower() and str(len(args) + 1) in tokens(x)
                for x in lines):
-        ko('total %d not displayed (expected "Total arguments: %d")'
+        ko('total %d not displayed; expected "Total arguments: %d"'
            % (len(args) + 1, len(args) + 1))
     compare(expected, out)
 
@@ -660,12 +773,12 @@ def ck_ex1(out, inp, args):
     body = lines[1:] if lines and "===" in lines[0] else lines
     for a in invalid:
         if a.strip() and not any(a in x for x in body):
-            ko("no error message for the invalid score '%s' (expected"
-               " \"Invalid parameter: '%s'\")" % (short(a, 30), short(a, 30)))
+            ko("no error message for the invalid score '%s'; expected"
+               " \"Invalid parameter: '%s'\"" % (short(a, 30), short(a, 30)))
     if not valid:
         if not any(re.search(r"usage|no (valid )?scores?|provided", x, re.I)
                    for x in body):
-            ko('no message when there is no valid score (expected "%s")'
+            ko('no message when there is no valid score; expected "%s"'
                % short(USAGE1, 45))
     else:
         text = "\n".join(body)
@@ -736,7 +849,7 @@ def ck_ex2(out, inp, args):
     for s, r in errors:
         bad = r.partition("'")[2].partition("'")[0].strip()
         if r.startswith("Error") and bad and bad not in out:
-            ko("no error message for the input \"%s\" (expected like \"%s\")"
+            ko("no error message for the input \"%s\"; expected a line like \"%s\""
                % (short(s, 30), short(r, 60)))
     compare(expected, out)
 
@@ -751,8 +864,8 @@ def ck_ex3(out, inp, args):
             continue
         if v is not None:
             if isinstance(v, dict):
-                say("WARN", 'an empty set is displayed as "{}" (line "%s"):'
-                    ' Python displays it as "set()"' % short(x, 40))
+                say("FREE", 'an empty set is displayed as "{}", Python'
+                    ' displays "set()"')
                 v = set()
             found.append(v)
     n = len(found)
@@ -761,9 +874,9 @@ def ck_ex3(out, inp, args):
            " distinct, common, 4 \"Only ... has\", 4 \"... is missing\")" % n)
         return
     if (n - 2) % 3:
-        say("WARN", "%d sets displayed: could not match them with the"
-            " example (players, distinct, common, only, missing):"
-            " check by hand" % n)
+        say("WARN", "%d sets displayed; expected 3 per player (its set, \"only"
+            " ... has\", \"... is missing\") + 2 (all distinct, common):"
+            " the sets could not be checked" % n)
         return
     p = (n - 2) // 3
     players, union, common = found[:p], found[p], found[p + 1]
@@ -827,7 +940,7 @@ def ck_ex4(out, inp, args):
     for a, m, words in errs:
         if not any(ERR4.search(x) and any(w and w in x for w in words)
                    for x in lines):
-            ko('no error message for the parameter "%s" (expected like "%s")'
+            ko('no error message for the parameter "%s"; expected a line like "%s"'
                % (short(a, 30), short(m, 60)))
     total = sum(inv.values())
     if not inv or total <= 0:
@@ -850,14 +963,13 @@ def ck_ex4(out, inp, args):
     # (an empty inventory may be displayed first: only non-empty dicts)
     dicts = [d for d in (literal(x, (dict,)) for x in lines) if d]
     if not dicts:
-        ko("the inventory dict is not displayed (expected %s)"
+        ko("the inventory dict is not displayed; expected %s"
            % short(repr(inv), 50))
     elif dicts[0] != inv:
         ko("inventory: %s; expected %s" % (short(repr(dicts[0]), 50),
                                            short(repr(inv), 50)))
     elif list(dicts[0]) != list(inv):
-        say("WARN", "inventory %s: items not in the command-line order"
-            % short(repr(dicts[0]), 50))
+        say("FREE", "the inventory is not in the command-line order")
     lists = [v for v in (literal(x, (list,)) for x in lines) if v is not None]
     if list(inv) not in lists:
         ko("the item list %s is not displayed" % short(repr(list(inv)), 50))
@@ -866,7 +978,7 @@ def ck_ex4(out, inp, args):
     for k, v in inv.items():
         pc = v / total * 100
         if not any(word_in(k, x) and has_number(x, pc, 0.5) for x in lines):
-            ko("no percentage line for '%s' (expected %s%%)"
+            ko("no percentage line for '%s'; expected %s%%"
                % (k, round(pc, 1)))
     for what, k, kw in (("most", most, r"most|max|highest|biggest|largest"),
                         ("least", least, r"least|min|lowest|smallest|fewest")):
@@ -895,12 +1007,13 @@ def ck_ex5(out, inp, args):
             ev.append((i, int(m.group(1))))
     if len(ev) != 1000:
         if not ev and len(lines) > 1000:
-            say("WARN", 'the events are not displayed as "Event <n>: ...":'
-                " could not count them, check by hand")
+            say("WARN", 'no line starts with "Event <number>"; expected'
+                ' something like "Event 0: Player bob did action run": the'
+                " events could not be counted")
         else:
             ko('%d "Event <n>" lines; expected 1000 events' % len(ev))
     elif [n for _, n in ev] != list(range(ev[0][1], ev[0][1] + 1000)):
-        say("WARN", "the events are not numbered in order")
+        say("FREE", "the events are not numbered in order")
     events = [re.sub(r"^\s*Event\s+\d+\s*:?", "", lines[i]) for i, _ in ev]
     if len(set(events)) == 1:
         ko('the %d events are all the same ("%s"): they must be random'
@@ -914,8 +1027,8 @@ def ck_ex5(out, inp, args):
             and all(isinstance(t, tuple) and len(t) == 2 for t in vals[k])):
         k += 1
     if k >= len(vals):
-        ko("no list of 10 events displayed after the 1000 events (expected"
-           " \"Built list of 10 events: [('bob', 'run'), ...]\")")
+        ko("no list of 10 events displayed after the 1000 events; expected"
+           " \"Built list of 10 events: [('bob', 'run'), ...]\"")
         return
     built = vals[k]
     got = [v for v in vals[k + 1:] if isinstance(v, tuple)]
@@ -927,10 +1040,10 @@ def ck_ex5(out, inp, args):
         ko("the events consumed %s are not the events of the list %s"
            % (short(repr(got), 40), short(repr(built), 40)))
     elif not rem:
-        say("WARN", 'the remaining list is not displayed after each event'
-            ' (the example shows "Remains in list: [...]")')
+        say("FREE", 'the example also shows the remaining list after each'
+            ' event ("Remains in list: [...]")')
     elif len(rem) != 10:
-        say("WARN", "%d remaining lists displayed; the example shows one"
+        say("FREE", "%d remaining lists displayed; the example shows one"
             " after each of the 10 events" % len(rem))
     else:
         cur = list(built)
@@ -940,9 +1053,6 @@ def ck_ex5(out, inp, args):
                 ko("after %s was consumed, the list is %s; expected %s"
                    % (t, short(repr(r), 50), short(repr(cur), 50)))
                 break
-    if ev and ev[0][1] != 0:
-        say("WARN", "the events are numbered from %d; the example numbers"
-            " them from 0" % ev[0][1])
     shape(lines, ["=== Game Data Stream Processor ==="]
           + ["Event INT: Player NAME did action NAME"] * 1000
           + ["Built list of 10 events: LIST"]
@@ -955,8 +1065,9 @@ def ck_ex6(out, inp, args):
     lists = [v for v in (literal(x, (list,)) for x in lines) if v is not None]
     dicts = [v for v in (literal(x, (dict,)) for x in lines) if v is not None]
     if len(lists) < 3 or len(dicts) < 2:
-        say("WARN", "found %d list(s) and %d dict(s) in the output; the"
-            " example displays 3 lists and 2 dicts: check by hand"
+        say("WARN", "%d list(s) and %d dict(s) displayed; expected 3 lists"
+            " (initial, all capitalized, capitalized only) and 2 dicts"
+            " (scores, high scores): they could not be checked"
             % (len(lists), len(dicts)))
         return
     l0, l1, l2 = lists[:3]
@@ -988,8 +1099,8 @@ def ck_ex6(out, inp, args):
     avg = sum(scores.values()) / len(scores)
     cand = [x for x in lines if "average" in x.lower()]
     if not cand:
-        say("WARN", "no line with the score average (example: \"Score"
-            " average is 410.11\")")
+        say("FREE", "the example also shows the average (\"Score average is"
+            " 410.11\")")
     elif not has_number(cand[0], avg, 0.051):
         ko("average: \"%s\"; expected %s"
            % (short(cand[0], 50), round(avg, 2)))
@@ -1022,8 +1133,8 @@ if __name__ == "__main__":
     try:
         globals()["ck_" + name](output, stdin, sys.argv[4:])
     except Exception as e:
-        say("WARN", "the tester could not analyse this output (%s: %s):"
-            " check by hand" % (type(e).__name__, short(str(e), 50)))
+        say("WARN", "the tester could not read this output (%s: %s):"
+            " not checked" % (type(e).__name__, short(str(e), 50)))
 EOF
 CK="$TMP/ck.py"
 
@@ -1039,8 +1150,61 @@ elif python3 -m mypy --version > /dev/null 2>&1; then MYPY=(python3 -m mypy); fi
 # ----------------------------- Work on a copy ------------------------------- #
 WORK="$TMP/work"
 mkdir -p "$WORK"
-tar -C "$DIR" --exclude=.git --exclude=__pycache__ --exclude=.mypy_cache -cf - . | tar -C "$WORK" -xf -
+tar -C "$DIR" --exclude=.git --exclude=__pycache__ --exclude=.mypy_cache -cf - . | tar -C "$WORK" -xmf -
 export PT_ROOT="$WORK" PT_EXC="$TMP/exc"
+
+# ------------------------- What is really submitted ------------------------- #
+# Only what is (or could be) in your repository matters: files that git ignores
+# are never reported. Outside a git repository, your .gitignore files are used.
+HAS_GIT=0; IN_GIT=0
+command -v git > /dev/null 2>&1 && HAS_GIT=1
+[ $HAS_GIT -eq 1 ] && git -C "$DIR" rev-parse --is-inside-work-tree > /dev/null 2>&1 && IN_GIT=1
+# tracked <path>: is it committed (or added)?
+tracked() { [ $IN_GIT -eq 1 ] && [ -n "$(git -C "$DIR" ls-files -- "$1" 2>/dev/null | head -1)" ]; }
+# ignored <path>: does a .gitignore exclude it?
+ignored() {
+	local g
+	[ $HAS_GIT -eq 1 ] || return 1
+	if [ $IN_GIT -eq 1 ]; then git -C "$DIR" check-ignore -q -- "$1" 2>/dev/null; return; fi
+	if [ ! -d "$TMP/ignore/.git" ]; then
+		mkdir -p "$TMP/ignore"
+		git -C "$TMP/ignore" init -q > /dev/null 2>&1 || return 1
+		while IFS= read -r g; do
+			mkdir -p "$TMP/ignore/$(dirname "$g")" && cp "$DIR/$g" "$TMP/ignore/$g"
+		done < <(cd "$DIR" && find . -name .git -prune -o -name .gitignore -type f -print 2>/dev/null)
+	fi
+	git -C "$TMP/ignore" -c core.excludesFile=/dev/null check-ignore -q -- "$1" 2>/dev/null
+}
+# extra_line <files...>: "files" line, with the files that the subject does not ask for
+extra_line() {
+	local f bad=() later=()
+	for f in "$@"; do
+		if tracked "$f"; then bad+=("$f")
+		elif ! ignored "$f"; then later+=("$f"); fi
+	done
+	if [ ${#bad[@]} -eq 0 ]; then line_ok "files" "(only the requested files)"
+	else
+		line_warn "files" "${#bad[@]} file(s) committed in git but not requested by the subject:"
+		for f in "${bad[@]:0:8}"; do note "$f"; done
+		[ ${#bad[@]} -gt 8 ] && note "… (${#bad[@]} files in total)"
+		note "git rm --cached ${bad[0]}   (\"submit only the files requested\")"
+	fi
+	if [ ${#later[@]} -gt 0 ]; then
+		[ ${#later[@]} -gt 5 ] && later=("${later[@]:0:5}" "… (${#later[@]} in total)")
+		tip "not requested by the subject, do not push: ${later[*]}"
+	fi
+	return 0
+}
+# caches_line: __pycache__ / .mypy_cache are normal on your disk, not in git
+caches_line() {
+	local c
+	[ $IN_GIT -eq 1 ] || return 0
+	mapfile -t c < <(git -C "$DIR" -c core.quotePath=false ls-files 2>/dev/null \
+		| grep -oE '^(.*/)?(__pycache__|\.mypy_cache)/' | sort -u)
+	[ ${#c[@]} -eq 0 ] && return 0
+	line_warn "caches" "cache folder(s) committed in git: ${c[*]:0:5}"
+	note "git rm -r --cached ${c[0]}   then add __pycache__/ and .mypy_cache/ to .gitignore"
+}
 
 # ----------------------------- Execution tools ------------------------------ #
 # run_py <stdin file> <pt.py arguments...> → RC, $TMP/out, $TMP/err, EXC
@@ -1057,40 +1221,40 @@ run_py() {
 
 # Results of one test line
 # (after a timeout, the other tests of the same line are skipped)
-# T_WARNS: differences with the subject's example ("<text><TAB><test>"), shown on a "!!" line
-t_begin() { T_FAILS=(); T_WARNS=(); T_N=0; T_INFO=""; T_NOTE=""; T_TIMEOUT=0; }
+t_begin() {
+	T_FAILS=(); T_WARNS=(); T_FREE=(); T_NOTES=(); T_N=0; T_INFO=""; T_NOTE=""; T_SKIP=""
+	T_TIMEOUT=0; T_STOP=0
+}
 t_fail() { T_FAILS+=("$1"); }
+t_warn() { T_WARNS+=("$1"); }
+# t_free <text>: a difference that the subject allows (a dim remark, not a warning)
+t_free() { T_FREE+=("$1"); }
 t_ok() { [ ${#T_FAILS[@]} -eq 0 ]; }
 t_end() {
 	local m i=0
-	if t_ok; then
-		line_ok "$1" "${T_INFO:-($T_N tests)}"
-	else
+	if t_ok && [ -n "$T_SKIP" ]; then
+		line_skip "$1" "$T_SKIP"
+	elif ! t_ok; then
 		line_ko "$1"
-		for m in "${T_FAILS[@]}"; do
+		distinct "${T_FAILS[@]}"
+		for m in "${DIST[@]}"; do
 			i=$((i + 1))
-			if [ $i -gt 6 ]; then msg "… (${#T_FAILS[@]} errors in total)"; break; fi
+			if [ $i -gt 6 ]; then note "… (${#T_FAILS[@]} errors in total)"; break; fi
 			msg "$m"
 		done
+		distinct "${T_WARNS[@]}"
+		for m in "${DIST[@]:0:2}"; do wmsg "$m"; done
+		[ -n "$T_INFO" ] && note "$T_INFO"
 		[ -n "$T_NOTE" ] && note "$T_NOTE"
+	elif [ ${#T_WARNS[@]} -gt 0 ]; then
+		show_warns "$1"
+		[ -n "$T_INFO" ] && note "$T_INFO"
+	else
+		line_ok "$1" "${T_INFO:-($T_N tests)}"
+		show_free
 	fi
-	[ ${#T_WARNS[@]} -eq 0 ] && return
-	# the same difference in several tests is shown once
-	local u=() w x dup
-	for w in "${T_WARNS[@]}"; do
-		dup=0
-		for x in "${u[@]}"; do [ "${x%%$'\t'*}" = "${w%%$'\t'*}" ] && { dup=1; break; }; done
-		[ $dup -eq 0 ] && u+=("$w")
-	done
-	i=0
-	for w in "${u[@]:0:3}"; do
-		x=${w#*$'\t'}
-		m="${x:+$x: }${w%%$'\t'*}"
-		if [ $i -eq 0 ]; then line_warn "$1" "$m"; else note "$m"; fi
-		i=$((i + 1))
-	done
-	if [ ${#u[@]} -eq 1 ] && [ ${#T_WARNS[@]} -gt 1 ]; then note "(same difference in ${#T_WARNS[@]} tests)"
-	elif [ ${#u[@]} -gt 3 ]; then note "… (${#u[@]} different messages)"; fi
+	for m in "${T_NOTES[@]}"; do note "$m"; done
+	return 0
 }
 
 # Inputs, shown on one line: "5", "3"
@@ -1147,7 +1311,8 @@ t_prog() {
 	while read -r kind m; do
 		case $kind in
 			KO) t_fail "$what: $m" ;;
-			WARN) T_WARNS+=("$m"$'\t'"$what") ;;
+			WARN) t_warn "$what: $m" ;;
+			FREE) t_free "$what: $m" ;;
 			NOTE) [ -z "$T_NOTE" ] && T_NOTE=$m ;;
 		esac
 	done < "$TMP/ck"
@@ -1174,7 +1339,8 @@ t_snip() {
 	while read -r kind m; do
 		case $kind in
 			KO) t_fail "$m" ;;
-			WARN) T_WARNS+=("$m"$'\t') ;;
+			WARN) t_warn "$m" ;;
+			FREE) t_free "$m" ;;
 			INFO) T_INFO=$m ;;
 			COUNT) T_N=$((T_N + m)) ;;
 		esac
@@ -1189,8 +1355,8 @@ flake8_line() {
 	if [ -z "$out" ]; then line_ok "flake8"
 	else
 		line_ko "flake8"
-		head -4 <<< "$out" | cut -c1-120 | while IFS= read -r l; do msg "$l"; done
-		[ "$(wc -l <<< "$out")" -gt 4 ] && msg "… ($(wc -l <<< "$out") errors in total)"
+		head -4 <<< "$out" | cut -c1-220 | while IFS= read -r l; do msg "$l"; done
+		[ "$(wc -l <<< "$out")" -gt 4 ] && note "… ($(wc -l <<< "$out") errors in total)"
 	fi
 }
 
@@ -1202,8 +1368,8 @@ mypy_line() {
 	if [ -z "$out" ]; then line_ok "mypy"
 	else
 		line_ko "mypy"
-		head -4 <<< "$out" | cut -c1-120 | while IFS= read -r l; do msg "$l"; done
-		[ "$(wc -l <<< "$out")" -gt 4 ] && msg "… ($(wc -l <<< "$out") errors in total)"
+		head -4 <<< "$out" | cut -c1-220 | while IFS= read -r l; do msg "$l"; done
+		[ "$(wc -l <<< "$out")" -gt 4 ] && note "… ($(wc -l <<< "$out") errors in total)"
 	fi
 }
 
@@ -1225,7 +1391,7 @@ hints_line() {
 	fi
 	line_ko "type hints"
 	for l in "${m[@]:0:6}"; do msg "$l"; done
-	[ ${#m[@]} -gt 6 ] && msg "… (${#m[@]} in total)"
+	[ ${#m[@]} -gt 6 ] && note "… (${#m[@]} in total)"
 	note "\"All functions and methods must include type hints\""
 }
 
@@ -1280,8 +1446,7 @@ static_line() {
 		note "authorized: $text"
 	fi
 	if [ ${#warn[@]} -gt 0 ]; then
-		line_warn "authorized" "not in the authorized list: ${warn[*]}"
-		note "tolerated here (type hints / small helper), but be ready to justify it"
+		tip "not in the authorized list, usually accepted for type hints: ${warn[*]}"
 	fi
 }
 
@@ -1363,9 +1528,8 @@ if wanted 1; then
 		t_prog ex1 "$F" "" 50 -50
 		if t_ok; then line_ok "negative scores" "($T_N tests, accepted as scores)"
 		else
-			line_warn "negative scores" "${T_FAILS[0]}"
-			note "-5 is a valid int(): the subject does not say if a negative score is valid,"
-			note "be ready to explain your choice"
+			line_ok "negative scores" "(rejected)"
+			tip "-5 is a valid int() and the subject does not say more: be ready to explain why you refuse it"
 		fi
 	fi
 fi
@@ -1402,11 +1566,11 @@ for text, want in cases:
     elif v != want:
         print("KO %s: returns %s; expected %r" % (what, short(repr(v)), want))
     elif not all(type(x) is float for x in v):
-        print("WARN %s: returns %r: the coordinates should be floats"
+        print("WARN %s: returns %r; expected floats"
               % (what, v))
     elif printed.count("\n") < n_bad:
-        print("WARN %s: %d invalid line(s) but only %d line(s) printed: "
-              "each improper input should get an error message"
+        print("WARN %s: %d invalid line(s) but %d line(s) printed; expected "
+              "an error message for each invalid input"
               % (what, n_bad, printed.count("\n")))
 print("COUNT %d" % len(cases))
 EOF
@@ -1448,8 +1612,8 @@ need = [p for p in inspect.signature(f).parameters.values()
                                                p.POSITIONAL_OR_KEYWORD)]
 res = []
 if need:
-    print("WARN gen_player_achievements%s needs arguments: the subject calls "
-          "it without any; its results are not tested" % inspect.signature(f))
+    print("WARN gen_player_achievements%s; expected no required argument, "
+          "like in the subject: not tested" % inspect.signature(f))
 else:
     for _ in range(300):
         v, printed, e = run(f)
@@ -1465,7 +1629,7 @@ if len(res) == 300:
     allv = set().union(*res)
     sizes = sorted(set(len(s) for s in res))
     if any(not isinstance(x, str) for x in allv):
-        print("WARN gen_player_achievements() returns %s: achievements "
+        print("FREE gen_player_achievements() returns %s: achievements "
               "should be names (str)" % short(repr(res[0]), 40))
     if len(set(frozenset(s) for s in res)) == 1:
         print("KO 300 calls of gen_player_achievements() always return %s: "
@@ -1504,9 +1668,9 @@ if wanted 3; then
 		t_end "program"
 		if t_ok; then
 			if [ "$(printf '%s\n' "${outs[@]}" | sort -u | wc -l)" -eq 1 ]; then
-				line_warn "random" "the 10 runs (different random seeds) give the same output"
+				line_warn "random" "10 runs print exactly the same sets; expected random achievements (random.seed() left in the code?)"
 			elif [ $n_empty -eq 10 ]; then
-				line_warn "random" "\"Common achievements\" is empty in all the 10 runs"
+				line_warn "random" "no common achievement in 10 runs; expected some, most of the time"
 				note "subject: adjust the numbers so that all the requested sets are likely to be non-empty"
 			else
 				line_ok "random" "(different outputs, common achievements found in $((10 - n_empty))/10 runs)"
@@ -1690,7 +1854,7 @@ if wanted 6; then
 		T_INFO="($nlc list and $ndc dict comprehensions)"
 		t_end "comprehensions"
 		if grep -q '^SPLIT' <<< "$FEAT"; then
-			line_warn "single line" "comprehension on several lines line(s) $(sed -n 's/^SPLIT [a-z]* //p' <<< "$FEAT" | tr '\n' ' ')"
+			line_warn "single line" "comprehension written on several lines although it fits in one, line(s) $(sed -n 's/^SPLIT [a-z]* //p' <<< "$FEAT" | tr '\n' ' ')"
 			note "subject: \"Each comprehension should be on a single line (unless it exceeds the line size)\""
 		fi
 		t_begin
@@ -1702,7 +1866,7 @@ if wanted 6; then
 		T_INFO="($T_N runs: capitalized lists, score dict, average, high scores)"
 		t_end "program"
 		if t_ok && [ "$(printf '%s\n' "${scores[@]}" | sort -u | wc -l)" -eq 1 ] && [ -n "${scores[0]}" ]; then
-			line_warn "random" "the 8 runs (different random seeds) give the same scores: they should be random"
+			line_warn "random" "8 runs give the same scores; expected random scores (random.seed() left in the code?)"
 		fi
 	fi
 fi
@@ -1716,19 +1880,13 @@ if [ ${#WANTED[@]} -eq 0 ]; then
 		[ex4/ft_inventory_system.py]=1 [ex5/ft_data_stream.py]=1
 		[ex6/ft_data_alchemist.py]=1
 	)
-	extra=""
+	extra=()
 	while IFS= read -r f; do
 		f=${f#./}
-		[ -n "${EXPECTED[$f]}" ] || extra+="$f "
+		[ -n "${EXPECTED[$f]}" ] || extra+=("$f")
 	done < <(cd "$DIR" && find ./ex[0-9]* -type f ! -path '*/__pycache__/*' ! -path '*/.mypy_cache/*' 2>/dev/null | sort)
-	if [ -z "$extra" ]; then line_ok "files" "(only the requested files)"
-	else
-		line_warn "files" "files that are not requested (\"return only the files requested\"):"
-		note "$extra"
-	fi
-	if [ -n "$(cd "$DIR" && find . -name __pycache__ -o -name .mypy_cache 2>/dev/null | head -1)" ]; then
-		line_warn "caches" "__pycache__ / .mypy_cache folders found: do not push them"
-	fi
+	extra_line "${extra[@]}"
+	caches_line
 fi
 
 printf "\n${B}Result:${N} ${G}%d OK${N}, ${R}%d KO${N}, ${Y}%d warning(s)${N}, ${D}%d skipped${N}\n" \

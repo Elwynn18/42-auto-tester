@@ -79,13 +79,72 @@ export PYTHONDONTWRITEBYTECODE=1 PYTHONIOENCODING=utf-8 PYTHONUTF8=1
 N_OK=0; N_KO=0; N_SKIP=0; N_WARN=0
 
 lbl() { printf "%s%*s" "$1" $(( ${#1} < 22 ? 22 - ${#1} : 0 )) ""; }
-section() { printf "\n${B}== %s ==${N}\n" "$1"; }
+section() { N_WORDING=0; printf "\n${B}== %s ==${N}\n" "$1"; }
 line_ok() { printf "  %s ${G}OK${N}%s\n" "$(lbl "$1")" "${2:+ ${D}$2${N}}"; N_OK=$((N_OK + 1)); }
 line_ko() { printf "  %s ${R}KO${N}\n" "$(lbl "$1")"; N_KO=$((N_KO + 1)); }
-line_warn() { printf "  %s ${Y}!!${N} %s\n" "$(lbl "$1")" "$2"; N_WARN=$((N_WARN + 1)); }
+# show_msg <mark> <text>: "<what happened>; expected <...>" is shown on two lines
+show_msg() {
+	local a=$2 b=""
+	if [[ $a == *"; expected "* ]]; then b=${a#*"; expected "}; a=${a%%"; expected "*}; fi
+	printf "%s %s\n" "$1" "$a"
+	[ -n "$b" ] && printf "        ${G}expected:${N} %s\n" "$b"
+	return 0
+}
+line_warn() { show_msg "  $(lbl "$1") ${Y}!!${N}" "$2"; N_WARN=$((N_WARN + 1)); }
 line_skip() { printf "  %s ${D}-- %s${N}\n" "$(lbl "$1")" "$2"; N_SKIP=$((N_SKIP + 1)); }
-msg() { printf "      ${R}✗${N} %s\n" "$1"; }
+msg() { show_msg "      ${R}✗${N}" "$1"; }
+wmsg() { show_msg "      ${Y}!!${N}" "$1"; }
 note() { printf "      ${D}%s${N}\n" "$1"; }
+# tip <text>: a remark under an OK line (nothing to fix)
+tip() { printf "      ${D}· %s${N}\n" "$1"; }
+
+# distinct <messages...> → DIST: each message once. In "<test>: <message>", the
+# test does not count: the same remark on 10 tests is shown once, for the first one.
+distinct() {
+	local m k i
+	local -A at=()
+	local cnt=()
+	DIST=()
+	for m in "$@"; do
+		k="x${m#*: }"
+		i=${at["$k"]}
+		if [ -n "$i" ]; then cnt[i]=$((cnt[i] + 1))
+		else at["$k"]=${#DIST[@]}; DIST+=("$m"); cnt+=(0); fi
+	done
+	for i in "${!DIST[@]}"; do
+		[ "${cnt[i]}" -eq 0 ] && continue
+		m=${DIST[i]}; k=" (same thing in ${cnt[i]} other test(s))"
+		if [[ $m == *"; expected "* ]]; then DIST[i]="${m%%"; expected "*}$k; expected ${m#*"; expected "}"
+		else DIST[i]+=$k; fi
+	done
+}
+# show_warns <label>: "!!" line(s) of T_WARNS
+show_warns() {
+	local m
+	distinct "${T_WARNS[@]}"
+	line_warn "$1" "${DIST[0]}"
+	for m in "${DIST[@]:1:4}"; do wmsg "$m"; done
+	[ ${#DIST[@]} -gt 5 ] && note "… (${#DIST[@]} warnings in total)"
+	return 0
+}
+# show_free: remarks of T_FREE under an OK line. A different wording is shown only
+# twice per exercise: it is allowed, one or two examples are enough.
+N_WORDING=0
+show_free() {
+	local m i=0
+	[ ${#T_FREE[@]} -eq 0 ] && return 0
+	distinct "${T_FREE[@]}"
+	for m in "${DIST[@]}"; do
+		if [[ $m == *"not the text of the example"* ]]; then
+			[ $N_WORDING -ge 2 ] && continue
+			N_WORDING=$((N_WORDING + 1))
+		fi
+		tip "$m"
+		i=$((i + 1))
+		[ $i -ge 2 ] && break
+	done
+	return 0
+}
 
 # Exercises to test
 EXS=(0 1 2 3 4)
@@ -124,7 +183,7 @@ ROOT = os.path.realpath(os.environ.get("PT_ROOT", "."))
 FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
-def short(s, n=70):
+def short(s, n=100):
     out = ""
     for c in s:
         if c == "\n":
@@ -137,6 +196,89 @@ def short(s, n=70):
             out += c
     return out if len(out) <= n else out[:n] + "…"
 
+def around(s, i, n=100):
+    """s on one line; when it is long, only the part around its character i"""
+    if len(s) <= n or i < n * 2 // 3:
+        return short(s, n)
+    return "…" + short(s[i - n // 3:], n)
+
+
+def two(got, exp, n=100):
+    """(got, exp), both cut around their first difference so that it is visible"""
+    i = 0
+    while i < min(len(got), len(exp)) and got[i] == exp[i]:
+        i += 1
+    return around(got, i, n), around(exp, i, n)
+
+
+def line_diff(exp, got):
+    """first difference between two texts, in plain words ("" if there is none)"""
+    if exp == got:
+        return ""
+    if not got:
+        return 'prints nothing; expected "%s"' % short(exp)
+    el, gl = exp.splitlines(keepends=True), got.splitlines(keepends=True)
+    i = 0
+    while i < len(el) and i < len(gl) and el[i] == gl[i]:
+        i += 1
+    at = "line %d: " % (i + 1)
+    if i >= len(gl):
+        return 'the output stops after line %d; expected one more line: "%s"' \
+            % (i, short(el[i].rstrip("\n")))
+    if i >= len(el):
+        if not "".join(gl[i:]).strip():
+            return "extra blank line at the end (line %d)" % (i + 1)
+        return 'extra output at the end, line %d: "%s"' % (i + 1, short("".join(gl[i:])))
+    g, e = gl[i].rstrip("\r\n"), el[i].rstrip("\r\n")
+    if g == e:
+        if gl[i] == g:
+            return at + 'no newline at the end of "%s"' % around(g, len(g))
+        if el[i] == e:
+            return at + 'extra newline after "%s"' % around(g, len(g))
+        return at + "the line endings differ (\\r\\n / \\n)"
+    if not g.strip() and i + 1 < len(gl) and gl[i + 1] == el[i]:
+        return at + 'extra blank line before "%s"' % short(e)
+    if not e.strip() and i + 1 < len(el) and el[i + 1] == gl[i]:
+        return at + 'missing blank line before "%s"' % short(g)
+    if g and e.startswith(g) and g[-1] in " :":
+        return at + 'stops after "%s"; expected "%s" right after it, on the same line' \
+            % (around(g, len(g)), short(e[len(g):]))
+    why = ""
+    if g.split() == e.split():
+        why = " (only the spaces differ)"
+    elif g.lower() == e.lower():
+        why = " (only the capital letters differ)"
+    a, b = two(g, e)
+    return at + '"%s"; expected "%s"%s' % (a, b, why)
+
+
+def loose(line):
+    """a line without its layout: spaces, capital letters, typographic quotes"""
+    line = line.replace("\u2019", "'").replace("\u2018", "'")
+    return "".join(line.split()).lower()
+
+
+def example_diff(exp, got):
+    """first difference with an example output whose wording is free: the
+    layout (blank lines, spaces, line breaks, capital letters) does not count"""
+    if loose(exp) == loose(got):
+        return ""
+    el = [x.strip() for x in exp.splitlines() if x.strip()]
+    gl = [x.strip() for x in got.splitlines() if x.strip()]
+    i = j = 0
+    while i < len(el) and j < len(gl):
+        e, g = loose(el[i]), loose(gl[j])
+        if e != g and j + 1 < len(gl) and e == g + loose(gl[j + 1]):
+            j += 1      # the same text on two lines (input() prompt)
+        elif e != g and i + 1 < len(el) and g == e + loose(el[i + 1]):
+            i += 1
+        elif e != g:
+            return '"%s" / example: "%s"' % two(gl[j], el[i])
+        i, j = i + 1, j + 1
+    if i < len(el):
+        return 'no line like "%s"' % short(el[i])
+    return 'extra line "%s"' % short(gl[j]) if j < len(gl) else ""
+
 
 def summary(e):
     loc = ""
@@ -144,7 +286,7 @@ def summary(e):
         if os.path.realpath(fr.filename).startswith(ROOT + os.sep):
             loc = "%s:%s" % (os.path.basename(fr.filename), fr.lineno)
             break
-    m = short(str(e), 90)
+    m = short(str(e), 160)
     s = type(e).__name__ + (": " + m if m else "")
     return s + (" (" + loc + ")" if loc else "")
 
@@ -314,6 +456,11 @@ def warn(text):
     emit("W", text)
 
 
+def free(text):
+    """a difference that the subject allows: a remark, never a warning"""
+    emit("R", text)
+
+
 def note(text):
     emit("I", text)
 
@@ -390,8 +537,61 @@ elif python3 -m mypy --version > /dev/null 2>&1; then MYPY=(python3 -m mypy); fi
 # ----------------------------- Work on a copy ------------------------------- #
 WORK="$TMP/work"
 mkdir -p "$WORK"
-tar -C "$DIR" --exclude=.git --exclude=__pycache__ --exclude=.mypy_cache -cf - . | tar -C "$WORK" -xf -
+tar -C "$DIR" --exclude=.git --exclude=__pycache__ --exclude=.mypy_cache -cf - . | tar -C "$WORK" -xmf -
 export PT_ROOT="$WORK" PT_RES="$TMP/res"
+
+# ------------------------- What is really submitted ------------------------- #
+# Only what is (or could be) in your repository matters: files that git ignores
+# are never reported. Outside a git repository, your .gitignore files are used.
+HAS_GIT=0; IN_GIT=0
+command -v git > /dev/null 2>&1 && HAS_GIT=1
+[ $HAS_GIT -eq 1 ] && git -C "$DIR" rev-parse --is-inside-work-tree > /dev/null 2>&1 && IN_GIT=1
+# tracked <path>: is it committed (or added)?
+tracked() { [ $IN_GIT -eq 1 ] && [ -n "$(git -C "$DIR" ls-files -- "$1" 2>/dev/null | head -1)" ]; }
+# ignored <path>: does a .gitignore exclude it?
+ignored() {
+	local g
+	[ $HAS_GIT -eq 1 ] || return 1
+	if [ $IN_GIT -eq 1 ]; then git -C "$DIR" check-ignore -q -- "$1" 2>/dev/null; return; fi
+	if [ ! -d "$TMP/ignore/.git" ]; then
+		mkdir -p "$TMP/ignore"
+		git -C "$TMP/ignore" init -q > /dev/null 2>&1 || return 1
+		while IFS= read -r g; do
+			mkdir -p "$TMP/ignore/$(dirname "$g")" && cp "$DIR/$g" "$TMP/ignore/$g"
+		done < <(cd "$DIR" && find . -name .git -prune -o -name .gitignore -type f -print 2>/dev/null)
+	fi
+	git -C "$TMP/ignore" -c core.excludesFile=/dev/null check-ignore -q -- "$1" 2>/dev/null
+}
+# extra_line <files...>: "files" line, with the files that the subject does not ask for
+extra_line() {
+	local f bad=() later=()
+	for f in "$@"; do
+		if tracked "$f"; then bad+=("$f")
+		elif ! ignored "$f"; then later+=("$f"); fi
+	done
+	if [ ${#bad[@]} -eq 0 ]; then line_ok "files" "(only the requested files)"
+	else
+		line_warn "files" "${#bad[@]} file(s) committed in git but not requested by the subject:"
+		for f in "${bad[@]:0:8}"; do note "$f"; done
+		[ ${#bad[@]} -gt 8 ] && note "… (${#bad[@]} files in total)"
+		note "git rm --cached ${bad[0]}   (\"submit only the files requested\")"
+	fi
+	if [ ${#later[@]} -gt 0 ]; then
+		[ ${#later[@]} -gt 5 ] && later=("${later[@]:0:5}" "… (${#later[@]} in total)")
+		tip "not requested by the subject, do not push: ${later[*]}"
+	fi
+	return 0
+}
+# caches_line: __pycache__ / .mypy_cache are normal on your disk, not in git
+caches_line() {
+	local c
+	[ $IN_GIT -eq 1 ] || return 0
+	mapfile -t c < <(git -C "$DIR" -c core.quotePath=false ls-files 2>/dev/null \
+		| grep -oE '^(.*/)?(__pycache__|\.mypy_cache)/' | sort -u)
+	[ ${#c[@]} -eq 0 ] && return 0
+	line_warn "caches" "cache folder(s) committed in git: ${c[*]:0:5}"
+	note "git rm -r --cached ${c[0]}   then add __pycache__/ and .mypy_cache/ to .gitignore"
+}
 
 # ----------------------------- Execution tools ------------------------------ #
 # run_py <stdin file> <pt.py arguments...> → RC, $TMP/out, $TMP/err
@@ -412,30 +612,39 @@ run_script() {
 
 # Results of one test line
 # (after a timeout, the other tests of the same line are skipped)
-t_begin() { T_FAILS=(); T_WARNS=(); T_N=0; T_INFO=""; T_NOTE=""; T_TIMEOUT=0; T_SKIP=""; }
+t_begin() {
+	T_FAILS=(); T_WARNS=(); T_FREE=(); T_NOTES=(); T_N=0; T_INFO=""; T_NOTE=""; T_SKIP=""
+	T_TIMEOUT=0; T_STOP=0
+}
 t_fail() { T_FAILS+=("$1"); }
+t_warn() { T_WARNS+=("$1"); }
+# t_free <text>: a difference that the subject allows (a dim remark, not a warning)
+t_free() { T_FREE+=("$1"); }
 t_ok() { [ ${#T_FAILS[@]} -eq 0 ]; }
 t_end() {
 	local m i=0
-	if t_ok; then
-		if [ -n "$T_SKIP" ]; then
-			line_skip "$1" "$T_SKIP"
-		elif [ ${#T_WARNS[@]} -gt 0 ]; then
-			line_warn "$1" "${T_WARNS[0]}"
-			for m in "${T_WARNS[@]:1:3}"; do note "$m"; done
-		else
-			line_ok "$1" "${T_INFO:-($T_N tests${T_NOTE:+, $T_NOTE})}"
-		fi
-		return
+	if t_ok && [ -n "$T_SKIP" ]; then
+		line_skip "$1" "$T_SKIP"
+	elif ! t_ok; then
+		line_ko "$1"
+		distinct "${T_FAILS[@]}"
+		for m in "${DIST[@]}"; do
+			i=$((i + 1))
+			if [ $i -gt 6 ]; then note "… (${#T_FAILS[@]} errors in total)"; break; fi
+			msg "$m"
+		done
+		distinct "${T_WARNS[@]}"
+		for m in "${DIST[@]:0:2}"; do wmsg "$m"; done
+		[ -n "$T_INFO" ] && note "$T_INFO"
+	elif [ ${#T_WARNS[@]} -gt 0 ]; then
+		show_warns "$1"
+		[ -n "$T_INFO" ] && note "$T_INFO"
+	else
+		line_ok "$1" "${T_INFO:-($T_N tests${T_NOTE:+, $T_NOTE})}"
+		show_free
 	fi
-	line_ko "$1"
-	for m in "${T_FAILS[@]}"; do
-		i=$((i + 1))
-		if [ $i -gt 6 ]; then msg "… (${#T_FAILS[@]} errors in total)"; break; fi
-		msg "$m"
-	done
-	[ ${#T_WARNS[@]} -gt 0 ] && note "also: ${T_WARNS[0]}"
-	[ -n "$T_INFO" ] && note "$T_INFO"
+	for m in "${T_NOTES[@]}"; do note "$m"; done
+	return 0
 }
 
 # t_py <file> <what is tested> <python test code>
@@ -455,7 +664,8 @@ t_py() {
 	while IFS= read -r l; do
 		case ${l%% *} in
 			F) t_fail "${l#F }" ;;
-			W) T_WARNS+=("${l#W }") ;;
+			W) t_warn "${l#W }" ;;
+			R) t_free "${l#R }" ;;
 			I) T_NOTE=${l#I } ;;
 			N) T_N=$((T_N + ${l#N })) ;;
 		esac
@@ -491,8 +701,8 @@ flake8_line() {
 	if [ -z "$out" ]; then line_ok "flake8"
 	else
 		line_ko "flake8"
-		head -4 <<< "$out" | cut -c1-120 | while IFS= read -r l; do msg "$l"; done
-		[ "$(wc -l <<< "$out")" -gt 4 ] && msg "… ($(wc -l <<< "$out") errors in total)"
+		head -4 <<< "$out" | cut -c1-220 | while IFS= read -r l; do msg "$l"; done
+		[ "$(wc -l <<< "$out")" -gt 4 ] && note "… ($(wc -l <<< "$out") errors in total)"
 	fi
 }
 
@@ -504,8 +714,8 @@ mypy_line() {
 	if [ -z "$out" ]; then line_ok "mypy"
 	else
 		line_ko "mypy"
-		head -4 <<< "$out" | cut -c1-120 | while IFS= read -r l; do msg "$l"; done
-		[ "$(wc -l <<< "$out")" -gt 4 ] && msg "… ($(wc -l <<< "$out") errors in total)"
+		head -4 <<< "$out" | cut -c1-220 | while IFS= read -r l; do msg "$l"; done
+		[ "$(wc -l <<< "$out")" -gt 4 ] && note "… ($(wc -l <<< "$out") errors in total)"
 	fi
 }
 
@@ -541,7 +751,7 @@ ex_files() {
 declare -A FN_LAM=() FN_LOOPS=() FN_NESTED=() FN_CALLS=() FN_REFS=() FN_DECO=()
 fp_static() {
 	local ex=$1 base=$2 pol=$3 kind a b c d e f x m
-	local struct=() swarn=() bad=() hko=() hwarn=()
+	local top=() struct=() swarn=() bad=() hko=() hwarn=()
 	shift 3
 	DEFS=" "; USED=" "
 	FN_LAM=(); FN_LOOPS=(); FN_NESTED=(); FN_CALLS=(); FN_REFS=(); FN_DECO=()
@@ -551,8 +761,8 @@ fp_static() {
 			FUNC) FN_LAM[$a]=$b; FN_LOOPS[$a]=$c; FN_NESTED[$a]=$d; FN_CALLS[$a]=",$e,"; FN_REFS[$a]=",$f," ;;
 			DECO) FN_DECO[$a]+="$b;" ;;
 			USED) USED+="$a " ;;
-			TOP) swarn+=("$base:$a: code outside functions, run on import: $b") ;;
-			VAR) swarn+=("$base:$a: global variable: $b (\"Global variables\" are forbidden)") ;;
+			TOP) top+=("line $a") ;;
+			VAR) swarn+=("$base:$a: global variable: $b; expected no global variable (forbidden by the subject): move it into a function") ;;
 			BAD) bad+=("$b (line $a)") ;;
 			IMPORT)
 				if [ "$d" = 0 ]; then bad+=("import $b (line $a): external library")
@@ -568,14 +778,14 @@ fp_static() {
 						operator)
 							[ "$pol" = all ] || bad+=("import operator (line $a): not authorized in this exercise") ;;
 						typing)
-							[[ ",$c," == *,Callable,* ]] && hwarn+=("$base:$a: Callable imported from typing (subject: \"When using Callable as a type hint, use collections.abc\")") ;;
+							[[ ",$c," == *,Callable,* ]] && hwarn+=("$base:$a: Callable imported from typing; expected from collections.abc import Callable") ;;
 					esac
 				fi ;;
 			ATTR)
 				case $b in
 					functools.wraps) ;;
 					functools.*) [ "$pol" = wraps ] && bad+=("$b (line $a): only functools.wraps is authorized") ;;
-					typing.Callable) hwarn+=("$base:$a: typing.Callable (subject: \"When using Callable as a type hint, use collections.abc\")") ;;
+					typing.Callable) hwarn+=("$base:$a: typing.Callable; expected from collections.abc import Callable") ;;
 				esac ;;
 			HINT) hko+=("$base:$a: $b(): no type hint for $c") ;;
 			NHINT) hwarn+=("$base:$a: $b(): no type hint for $c") ;;
@@ -592,11 +802,12 @@ fp_static() {
 		for m in "${swarn[@]:0:2}"; do note "$m"; done
 	elif [ ${#swarn[@]} -gt 0 ]; then
 		line_warn "structure" "${swarn[0]}"
-		for m in "${swarn[@]:1:2}"; do note "$m"; done
-		note "(put the demonstration in functions / under if __name__ == \"__main__\":)"
+		for m in "${swarn[@]:1:3}"; do wmsg "$m"; done
+		[ ${#swarn[@]} -gt 4 ] && note "… (${#swarn[@]} global variables in total)"
 	else
 		line_ok "structure" "($# names found)"
 	fi
+	[ ${#top[@]} -gt 0 ] && tip "code outside functions runs when the file is imported (${top[*]:0:3}): if __name__ == \"__main__\": would avoid it (not required)"
 	if [ ${#bad[@]} -eq 0 ]; then line_ok "authorized"
 	else
 		line_ko "authorized"
@@ -612,7 +823,7 @@ fp_static() {
 		note "subject: \"Use type hints for all function signatures and return types\""
 	elif [ ${#hwarn[@]} -gt 0 ]; then
 		line_warn "type hints" "${hwarn[0]}"
-		for m in "${hwarn[@]:1:3}"; do note "$m"; done
+		for m in "${hwarn[@]:1:3}"; do wmsg "$m"; done
 	else
 		line_ok "type hints"
 	fi
@@ -623,7 +834,7 @@ has() { [[ $1 == *",$2,"* ]]; }
 
 # demo_line <exercise dir> <file> <words...>
 # Runs the program like the subject does: it must work and print a demonstration
-# (warning when one of the words of the subject's example output is missing).
+# (a remark when words of the subject's example output are missing).
 demo_line() {
 	local ex=$1 f=$2 k miss=()
 	shift 2
@@ -638,7 +849,7 @@ demo_line() {
 		t_fail "python3 $f prints nothing; expected a demonstration (see the subject's example output)"
 	else
 		for k in "$@"; do grep -qiF -- "$k" "$TMP/out" || miss+=("\"$k\""); done
-		[ ${#miss[@]} -gt 0 ] && T_WARNS+=("python3 $f: no ${miss[*]} in the output (compare with the subject's example output)")
+		[ ${#miss[@]} -gt 0 ] && t_free "not the text of the example (allowed), missing: ${miss[*]}"
 		T_INFO="(python3 $f: $(wc -l < "$TMP/out") lines printed)"
 	fi
 	t_end "program"
@@ -667,12 +878,12 @@ if wanted 0; then
 				has "${FN_CALLS[$fn]}" "$c" || t_fail "$fn(): $c() is not used (subject: use $c() with a lambda)"
 			done
 			[ "${FN_NESTED[$fn]}" = - ] || t_fail "$fn(): nested function(s) defined with def: ${FN_NESTED[$fn]//,/, } (use lambdas)"
-			[ "${FN_LOOPS[$fn]}" -gt 0 ] && T_WARNS+=("$fn(): uses a loop or a comprehension, the subject wants map / filter / sorted / min / max with lambdas")
+			[ "${FN_LOOPS[$fn]}" -gt 0 ] && t_warn "$fn() uses a loop or a comprehension; expected map / filter / sorted / min / max with lambdas"
 		done
 		for d in $DEFS; do
 			case $d in
 				artifact_sorter|power_filter|spell_transformer|mage_stats|main|*.*) ;;
-				*) T_WARNS+=("extra function $d() defined with def: \"Do not use the 'def' keyword to create named functions for simple operations\"") ;;
+				*) t_warn "extra function $d() defined with def; expected a lambda (\"Do not use the 'def' keyword to create named functions for simple operations\")" ;;
 			esac
 		done
 		t_end "lambdas"
@@ -814,12 +1025,12 @@ for powers in cases:
     if not ok:
         fail("%s returned %s; expected %s" % (what, R(r, 100), R(exp, 100)))
     elif set(r) != set(exp):
-        warn("%s returned extra keys: %s" % (what, R(r, 100)))
+        free("%s returned extra keys: %s" % (what, R(r, 100)))
 count()
 r, _, e = cap(m.mage_stats, [])
 if e is not None:
-    warn("mage_stats([]) raises %s: the subject does not say what an empty "
-         "list gives, be ready to explain your choice" % summary(e))
+    free("mage_stats([]) raises %s (the subject does not say what an empty list "
+         "gives)" % summary(e))
 EOF
 			t_begin
 			t_py "$F" "mage_stats()" "$CODE"
@@ -1034,7 +1245,7 @@ EOF
 			[[ "$DEFS" == *" $fn "* ]] && [[ "$USED" != *" $fn "* ]] && miss+=("$fn()")
 		done
 		if [ ${#miss[@]} -gt 0 ]; then
-			line_warn "demonstration" "never used in the program: ${miss[*]}"
+			line_warn "demonstration" "never used in the program: ${miss[*]}; expected a call to each of them"
 			note "subject: \"Your program must demonstrate use and efficiency of all your spells modifiers functions\""
 		fi
 	fi
@@ -1167,8 +1378,8 @@ for kind, item in (("flaming", "sword"), ("Éthéré", "bâton"), ("Holy", "")):
     count()
     r, _, e = cap(lambda: m.enchantment_factory(kind)(item))
     if e is not None or r != kind + " " + item:
-        warn("enchantment_factory(%r)(%r) gives %s; with the format "
-             "\"enchantment_type item_name\", expected %r"
+        warn("enchantment_factory(%r)(%r) gives %s; expected %r (format "
+             "\"enchantment_type item_name\")"
              % (kind, item, summary(e) if e else R(r), kind + " " + item))
 EOF
 			t_begin
@@ -1228,8 +1439,8 @@ if v and v2:
     count()
     r, _, e = cap(rc, "nothing")
     if e is not None or r is not None:
-        warn("recall('nothing') after store('nothing', None) gives %s; the stored "
-             "value is None" % (summary(e) if e else R(r)))
+        free("recall('nothing') after store('nothing', None) gives %s, although the "
+             "stored value is None" % (summary(e) if e else R(r)))
 EOF
 			t_begin
 			t_py "$F" "memory_vault()" "$CLOSURE_PY$CODE"
@@ -1266,7 +1477,7 @@ if wanted 3; then
 			T_N=$((T_N + 1))
 			case ${FN_DECO[memoized_fibonacci]} in
 				*lru_cache*) ;;
-				*cache*) T_WARNS+=("memoized_fibonacci(): decorated with @cache; the subject asks for functools.lru_cache") ;;
+				*cache*) t_warn "memoized_fibonacci(): decorated with @cache; expected @functools.lru_cache" ;;
 				*) t_fail "memoized_fibonacci(): not decorated with @functools.lru_cache" ;;
 			esac
 		fi
@@ -1320,8 +1531,8 @@ for op in ("divide", "power", ""):
              "\"If operation is unknown, properly handle the error\")"
              % (what, summary(e)))
     elif not deliberate:
-        warn("%s raises %s: make sure this is a deliberate error for an unknown "
-             "operation" % (what, summary(e)))
+        warn("%s raises %s; expected a deliberate error or value for an unknown "
+             "operation (\"properly handle the error\")" % (what, summary(e)))
 note(seen[0] if seen else "")
 EOF
 			t_begin
@@ -1364,12 +1575,13 @@ else:
         fail("partial_enchanter(base) returned %d function(s): %s; expected 3 "
              "specialized versions" % (len(funcs), R(r, 100)))
     elif len(r) > 3:
-        warn("partial_enchanter(base) returned %d entries; the subject asks for 3 "
-             "specialized versions" % len(r))
+        free("partial_enchanter(base) returned %d entries, the subject asks for 3"
+             % len(r))
     elements = []
     for k, v in funcs.items():
         if not isinstance(v, functools.partial):
-            warn("partial_enchanter(base)[%r] is not a functools.partial object" % k)
+            warn("partial_enchanter(base)[%r] is a plain function; expected a "
+                 "functools.partial object" % k)
         for target in ("Dragon", "Goblin King"):
             count()
             CALLS.clear()
@@ -1395,7 +1607,8 @@ else:
         else:
             elements.append(CALLS[0][1] if CALLS else None)
     if len(elements) == len(funcs) >= 3 and len(set(elements)) < len(elements):
-        warn("the specialized versions do not have different elements: %s" % elements)
+        warn("the elements of the specialized versions are %s; expected different "
+             "ones" % elements)
     if elements:
         note("elements: %s" % ", ".join(map(str, elements)))
     upper, _, e = cap(f, lambda power, element, target: (target, element, power))
@@ -1489,8 +1702,8 @@ else:
                 fail("dispatcher(%d) returned %r; expected a damage spell with %d "
                      "(subject: \"Damage spell: 42 damage\")" % (n, r, n))
             elif "damage" not in r.lower() and n == 42:
-                warn("dispatcher(42) returned %r: no \"damage\" (subject: "
-                     "\"Damage spell: 42 damage\")" % r)
+                free("dispatcher(42): not the text of the example (allowed): %r / "
+                     "example: \"Damage spell: 42 damage\"" % r)
             if n == 42:
                 shown.append(r)
     for s in ("fireball", "Frost Nova", ""):
@@ -1519,8 +1732,8 @@ else:
             results[desc or R(arg)] = r
     for desc, r in results.items():
         if "unknown" not in r.lower():
-            warn("dispatcher(%s) returned %r: no \"unknown\" (subject: \"Unknown "
-                 "spell type\")" % (desc, r))
+            warn("dispatcher(%s) returned %r; expected \"Unknown spell type\""
+                 % (desc, r))
             break
     if results:
         shown.append(next(iter(results.values())))
@@ -1556,7 +1769,7 @@ if wanted 4; then
 			has "${FN_REFS[$fn]}" wraps || t_fail "$fn(): functools.wraps is not used (subject: \"Use functools.wraps\")"
 		done
 		if [ -n "${FN_REFS[retry_spell]+set}" ]; then
-			has "${FN_REFS[retry_spell]}" wraps || T_WARNS+=("retry_spell(): functools.wraps is not used (the name and docstring of the spell are lost)")
+			has "${FN_REFS[retry_spell]}" wraps || t_warn "retry_spell(): functools.wraps is not used; expected @wraps(func) on the wrapper, or the name of the spell is lost"
 		fi
 		if [ -n "${FN_REFS[MageGuild.validate_mage_name]+set}" ]; then
 			T_N=$((T_N + 1))
@@ -1725,8 +1938,8 @@ if errs:
         for x in errs:
             fail(x)
     else:
-        warn("power_validator works only on a function whose only argument is "
-             "the power; it fails on %s" % errs[0])
+        warn("power_validator only works when the power is the only argument; "
+             "expected any function to work (*args, **kwargs): %s" % errs[0])
 EOF
 			t_begin
 			t_py "$F" "power_validator()" "$CODE"
@@ -1781,8 +1994,8 @@ for mx, n_fail, exc in ((3, 0, RuntimeError), (3, 2, RuntimeError),
         continue
     if r != exp_r:
         if not success and r == "Spell casting failed after 1 attempt" and mx == 1:
-            warn("%s returned %r; the subject's text gives \"... after 1 attempts\""
-                 % (what, r))
+            free("\"after 1 attempt\": the text of the subject gives \"after 1 "
+                 "attempts\"")
         else:
             fail("%s returned %s; expected %s" % (what, R(r), R(exp_r)))
     bad = [x for x in lines if not line_re.fullmatch(x)]
@@ -1794,9 +2007,8 @@ for mx, n_fail, exc in ((3, 0, RuntimeError), (3, 2, RuntimeError),
     exp = [(i, mx) for i in range(1, min(n_fail, mx - 1) + 1)]
     if got != exp:
         if not success and got == exp + [(mx, mx)]:
-            warn("%s also prints a retry message after the last attempt (%d/%d), "
-                 "when nothing is retried (subject's example: 1/3, 2/3, then the "
-                 "failure text)" % (what, mx, mx))
+            warn("%s also prints \"retrying\" after the last attempt (%d/%d); expected "
+                 "only the failure text then: nothing is retried" % (what, mx, mx))
         else:
             fail("%s prints attempts %s; expected %s" % (
                 what, ", ".join("%d/%d" % g for g in got) or "nothing",
@@ -1804,15 +2016,15 @@ for mx, n_fail, exc in ((3, 0, RuntimeError), (3, 2, RuntimeError),
     exp_calls = min(n_fail + 1, mx)
     if state["calls"] != exp_calls:
         if not success and state["calls"] == mx + 1:
-            warn("%s calls the spell %d times; \"Spell casting failed after %d "
-                 "attempts\" means %d calls" % (what, mx + 1, mx, mx))
+            warn("%s calls the spell %d times; expected %d calls (\"failed after %d "
+                 "attempts\")" % (what, mx + 1, mx, mx))
         else:
             fail("%s calls the spell %d times; expected %d"
                  % (what, state["calls"], exp_calls))
 spell, _ = flaky(0, RuntimeError)
 dec = m.retry_spell(3)(spell)
 if getattr(dec, "__name__", None) != "unstable_spell":
-    warn("retry_spell(3)(unstable_spell).__name__ is %s: use functools.wraps"
+    warn("retry_spell(3)(unstable_spell).__name__ is %s; expected its own name (functools.wraps)"
          % R(getattr(dec, "__name__", None)))
 EOF
 			t_begin
@@ -1864,19 +2076,13 @@ if [ ${#WANTED[@]} -eq 0 ]; then
 		[ex0/lambda_spells.py]=1 [ex1/higher_magic.py]=1 [ex2/scope_mysteries.py]=1
 		[ex3/functools_artifacts.py]=1 [ex4/decorator_mastery.py]=1
 	)
-	extra=""
+	extra=()
 	while IFS= read -r f; do
 		f=${f#./}
-		[ -n "${EXPECTED[$f]}" ] || extra+="$f "
+		[ -n "${EXPECTED[$f]}" ] || extra+=("$f")
 	done < <(cd "$DIR" && find ./ex[0-9]* -type f ! -path '*/__pycache__/*' ! -path '*/.mypy_cache/*' 2>/dev/null | sort)
-	if [ -z "$extra" ]; then line_ok "files" "(only the requested files)"
-	else
-		line_warn "files" "files that are not requested (\"Files to Submit\" lists one file per exercise):"
-		note "$extra"
-	fi
-	if [ -n "$(cd "$DIR" && find . -name __pycache__ -o -name .mypy_cache 2>/dev/null | head -1)" ]; then
-		line_warn "caches" "__pycache__ / .mypy_cache folders found: do not push them"
-	fi
+	extra_line "${extra[@]}"
+	caches_line
 fi
 
 printf "\n${B}Result:${N} ${G}%d OK${N}, ${R}%d KO${N}, ${Y}%d warning(s)${N}, ${D}%d skipped${N}\n" \

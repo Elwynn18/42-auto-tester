@@ -84,13 +84,72 @@ MOD=06
 N_OK=0; N_KO=0; N_SKIP=0; N_WARN=0
 
 lbl() { printf "%s%*s" "$1" $(( ${#1} < 22 ? 22 - ${#1} : 0 )) ""; }
-section() { printf "\n${B}== %s ==${N}\n" "$1"; }
+section() { N_WORDING=0; printf "\n${B}== %s ==${N}\n" "$1"; }
 line_ok() { printf "  %s ${G}OK${N}%s\n" "$(lbl "$1")" "${2:+ ${D}$2${N}}"; N_OK=$((N_OK + 1)); }
 line_ko() { printf "  %s ${R}KO${N}\n" "$(lbl "$1")"; N_KO=$((N_KO + 1)); }
-line_warn() { printf "  %s ${Y}!!${N} %s\n" "$(lbl "$1")" "$2"; N_WARN=$((N_WARN + 1)); }
+# show_msg <mark> <text>: "<what happened>; expected <...>" is shown on two lines
+show_msg() {
+	local a=$2 b=""
+	if [[ $a == *"; expected "* ]]; then b=${a#*"; expected "}; a=${a%%"; expected "*}; fi
+	printf "%s %s\n" "$1" "$a"
+	[ -n "$b" ] && printf "        ${G}expected:${N} %s\n" "$b"
+	return 0
+}
+line_warn() { show_msg "  $(lbl "$1") ${Y}!!${N}" "$2"; N_WARN=$((N_WARN + 1)); }
 line_skip() { printf "  %s ${D}-- %s${N}\n" "$(lbl "$1")" "$2"; N_SKIP=$((N_SKIP + 1)); }
-msg() { printf "      ${R}✗${N} %s\n" "$1"; }
+msg() { show_msg "      ${R}✗${N}" "$1"; }
+wmsg() { show_msg "      ${Y}!!${N}" "$1"; }
 note() { printf "      ${D}%s${N}\n" "$1"; }
+# tip <text>: a remark under an OK line (nothing to fix)
+tip() { printf "      ${D}· %s${N}\n" "$1"; }
+
+# distinct <messages...> → DIST: each message once. In "<test>: <message>", the
+# test does not count: the same remark on 10 tests is shown once, for the first one.
+distinct() {
+	local m k i
+	local -A at=()
+	local cnt=()
+	DIST=()
+	for m in "$@"; do
+		k="x${m#*: }"
+		i=${at["$k"]}
+		if [ -n "$i" ]; then cnt[i]=$((cnt[i] + 1))
+		else at["$k"]=${#DIST[@]}; DIST+=("$m"); cnt+=(0); fi
+	done
+	for i in "${!DIST[@]}"; do
+		[ "${cnt[i]}" -eq 0 ] && continue
+		m=${DIST[i]}; k=" (same thing in ${cnt[i]} other test(s))"
+		if [[ $m == *"; expected "* ]]; then DIST[i]="${m%%"; expected "*}$k; expected ${m#*"; expected "}"
+		else DIST[i]+=$k; fi
+	done
+}
+# show_warns <label>: "!!" line(s) of T_WARNS
+show_warns() {
+	local m
+	distinct "${T_WARNS[@]}"
+	line_warn "$1" "${DIST[0]}"
+	for m in "${DIST[@]:1:4}"; do wmsg "$m"; done
+	[ ${#DIST[@]} -gt 5 ] && note "… (${#DIST[@]} warnings in total)"
+	return 0
+}
+# show_free: remarks of T_FREE under an OK line. A different wording is shown only
+# twice per exercise: it is allowed, one or two examples are enough.
+N_WORDING=0
+show_free() {
+	local m i=0
+	[ ${#T_FREE[@]} -eq 0 ] && return 0
+	distinct "${T_FREE[@]}"
+	for m in "${DIST[@]}"; do
+		if [[ $m == *"not the text of the example"* ]]; then
+			[ $N_WORDING -ge 2 ] && continue
+			N_WORDING=$((N_WORDING + 1))
+		fi
+		tip "$m"
+		i=$((i + 1))
+		[ $i -ge 2 ] && break
+	done
+	return 0
+}
 
 # Parts to test: 1 = The Alembic, 2 = Distillation, 3 = The Great
 # Transmutation, 4 = Avoid the Explosion (or their names)
@@ -140,7 +199,7 @@ import traceback
 ROOT = os.path.realpath(os.environ.get("PT_ROOT", "."))
 
 
-def short(s, n=70):
+def short(s, n=100):
     out = ""
     for c in s:
         if c == "\n":
@@ -154,6 +213,89 @@ def short(s, n=70):
         else:
             out += c
     return out if len(out) <= n else out[:n] + "…"
+
+def around(s, i, n=100):
+    """s on one line; when it is long, only the part around its character i"""
+    if len(s) <= n or i < n * 2 // 3:
+        return short(s, n)
+    return "…" + short(s[i - n // 3:], n)
+
+
+def two(got, exp, n=100):
+    """(got, exp), both cut around their first difference so that it is visible"""
+    i = 0
+    while i < min(len(got), len(exp)) and got[i] == exp[i]:
+        i += 1
+    return around(got, i, n), around(exp, i, n)
+
+
+def line_diff(exp, got):
+    """first difference between two texts, in plain words ("" if there is none)"""
+    if exp == got:
+        return ""
+    if not got:
+        return 'prints nothing; expected "%s"' % short(exp)
+    el, gl = exp.splitlines(keepends=True), got.splitlines(keepends=True)
+    i = 0
+    while i < len(el) and i < len(gl) and el[i] == gl[i]:
+        i += 1
+    at = "line %d: " % (i + 1)
+    if i >= len(gl):
+        return 'the output stops after line %d; expected one more line: "%s"' \
+            % (i, short(el[i].rstrip("\n")))
+    if i >= len(el):
+        if not "".join(gl[i:]).strip():
+            return "extra blank line at the end (line %d)" % (i + 1)
+        return 'extra output at the end, line %d: "%s"' % (i + 1, short("".join(gl[i:])))
+    g, e = gl[i].rstrip("\r\n"), el[i].rstrip("\r\n")
+    if g == e:
+        if gl[i] == g:
+            return at + 'no newline at the end of "%s"' % around(g, len(g))
+        if el[i] == e:
+            return at + 'extra newline after "%s"' % around(g, len(g))
+        return at + "the line endings differ (\\r\\n / \\n)"
+    if not g.strip() and i + 1 < len(gl) and gl[i + 1] == el[i]:
+        return at + 'extra blank line before "%s"' % short(e)
+    if not e.strip() and i + 1 < len(el) and el[i + 1] == gl[i]:
+        return at + 'missing blank line before "%s"' % short(g)
+    if g and e.startswith(g) and g[-1] in " :":
+        return at + 'stops after "%s"; expected "%s" right after it, on the same line' \
+            % (around(g, len(g)), short(e[len(g):]))
+    why = ""
+    if g.split() == e.split():
+        why = " (only the spaces differ)"
+    elif g.lower() == e.lower():
+        why = " (only the capital letters differ)"
+    a, b = two(g, e)
+    return at + '"%s"; expected "%s"%s' % (a, b, why)
+
+
+def loose(line):
+    """a line without its layout: spaces, capital letters, typographic quotes"""
+    line = line.replace("\u2019", "'").replace("\u2018", "'")
+    return "".join(line.split()).lower()
+
+
+def example_diff(exp, got):
+    """first difference with an example output whose wording is free: the
+    layout (blank lines, spaces, line breaks, capital letters) does not count"""
+    if loose(exp) == loose(got):
+        return ""
+    el = [x.strip() for x in exp.splitlines() if x.strip()]
+    gl = [x.strip() for x in got.splitlines() if x.strip()]
+    i = j = 0
+    while i < len(el) and j < len(gl):
+        e, g = loose(el[i]), loose(gl[j])
+        if e != g and j + 1 < len(gl) and e == g + loose(gl[j + 1]):
+            j += 1      # the same text on two lines (input() prompt)
+        elif e != g and i + 1 < len(el) and g == e + loose(el[i + 1]):
+            i += 1
+        elif e != g:
+            return '"%s" / example: "%s"' % two(gl[j], el[i])
+        i, j = i + 1, j + 1
+    if i < len(el):
+        return 'no line like "%s"' % short(el[i])
+    return 'extra line "%s"' % short(gl[j]) if j < len(gl) else ""
 
 
 def summary(e):
@@ -172,38 +314,16 @@ def parse(path):
         return ast.parse(f.read(), path)
 
 
-def normalized(text):
-    lines = [x.rstrip() for x in text.splitlines()]
-    while lines and not lines[0]:
-        lines.pop(0)
-    while lines and not lines[-1]:
-        lines.pop()
-    return "".join(x + "\n" for x in lines)
-
-
 def cmd_diff(exp_path, got_path, mode=""):
+    """prints the first difference (mode "example": the layout does not count)"""
     with open(exp_path, encoding="utf-8", errors="replace", newline="") as f:
         exp = f.read()
     with open(got_path, encoding="utf-8", errors="replace", newline="") as f:
         got = f.read()
-    if mode == "n":
-        exp, got = normalized(exp), normalized(got)
-    if exp == got:
-        return 0
-    el = exp.splitlines(keepends=True)
-    gl = got.splitlines(keepends=True)
-    i = 0
-    while i < len(el) and i < len(gl) and el[i] == gl[i]:
-        i += 1
-    if not got:
-        print('prints nothing; expected "%s"' % short(exp))
-    elif i >= len(gl):
-        print('output stops after line %d; expected next: "%s"' % (i, short(el[i])))
-    elif i >= len(el):
-        print('extra output at line %d: "%s"' % (i + 1, short("".join(gl[i:]))))
-    else:
-        print('line %d: "%s"; expected "%s"' % (i + 1, short(gl[i]), short(el[i])))
-    return 1
+    d = example_diff(exp, got) if mode == "example" else line_diff(exp, got)
+    if d:
+        print(d)
+    return 1 if d else 0
 
 
 def bound_names(tree):
@@ -371,6 +491,11 @@ def warn(m):
     emit("WARN", m)
 
 
+def free(m):
+    """a difference that the subject allows: a remark, never a warning"""
+    emit("FREE", m)
+
+
 def rep(v):
     if isinstance(v, str):
         return '"%s"' % short(v, 160)
@@ -403,7 +528,7 @@ def check(what, fn, exp, args=(), pred=None, desc=None):
     else:
         fail("%s returns %s; expected %s" % (what, rep(got), desc or rep(exp)))
     if printed:
-        warn("%s prints %s (it should only return its result)"
+        warn("%s prints %s; expected nothing printed: it should only return its result"
              % (what, rep(printed)))
     return got
 
@@ -414,11 +539,8 @@ def same_text(got, exp):
 
 
 def check_text(what, fn, exp, args=(), desc=None):
-    """check() for a string; typographic quotes are accepted with a WARN"""
-    got = check(what, fn, exp, args, pred=lambda g: same_text(g, exp), desc=desc)
-    if got != exp and same_text(got, exp):
-        warn("%s uses typographic quotes (\u2019): the subject example uses '" % what)
-    return got
+    """check() for a string (typographic quotes are accepted)"""
+    return check(what, fn, exp, args, pred=lambda g: same_text(g, exp), desc=desc)
 
 
 def imp(name):
@@ -465,7 +587,7 @@ def cmd_exec(root, code):
     root = os.path.abspath(root)
     os.chdir(root)
     sys.path.insert(0, root)
-    g = {"__name__": "__pt__", "ok": ok, "fail": fail, "warn": warn,
+    g = {"__name__": "__pt__", "ok": ok, "fail": fail, "warn": warn, "free": free,
          "check": check, "check_text": check_text, "call": call, "imp": imp, "get": get, "rep": rep,
          "summary": summary, "short": short, "patched_alchemy": patched_alchemy,
          "importlib": importlib, "sys": sys, "os": os}
@@ -660,8 +782,61 @@ while IFS= read -r f; do VENV_DIRS+=("$(dirname "$f")"); done \
 EXCL=()
 for f in "${VENV_DIRS[@]}"; do EXCL+=("--exclude=$f"); done
 tar -C "$DIR" --exclude=.git --exclude=__pycache__ --exclude=.mypy_cache "${EXCL[@]}" -cf - . \
-	| tar -C "$WORK" -xf -
+	| tar -C "$WORK" -xmf -
 export PT_ROOT="$WORK" PT_EXC="$TMP/exc"
+
+# ------------------------- What is really submitted ------------------------- #
+# Only what is (or could be) in your repository matters: files that git ignores
+# are never reported. Outside a git repository, your .gitignore files are used.
+HAS_GIT=0; IN_GIT=0
+command -v git > /dev/null 2>&1 && HAS_GIT=1
+[ $HAS_GIT -eq 1 ] && git -C "$DIR" rev-parse --is-inside-work-tree > /dev/null 2>&1 && IN_GIT=1
+# tracked <path>: is it committed (or added)?
+tracked() { [ $IN_GIT -eq 1 ] && [ -n "$(git -C "$DIR" ls-files -- "$1" 2>/dev/null | head -1)" ]; }
+# ignored <path>: does a .gitignore exclude it?
+ignored() {
+	local g
+	[ $HAS_GIT -eq 1 ] || return 1
+	if [ $IN_GIT -eq 1 ]; then git -C "$DIR" check-ignore -q -- "$1" 2>/dev/null; return; fi
+	if [ ! -d "$TMP/ignore/.git" ]; then
+		mkdir -p "$TMP/ignore"
+		git -C "$TMP/ignore" init -q > /dev/null 2>&1 || return 1
+		while IFS= read -r g; do
+			mkdir -p "$TMP/ignore/$(dirname "$g")" && cp "$DIR/$g" "$TMP/ignore/$g"
+		done < <(cd "$DIR" && find . -name .git -prune -o -name .gitignore -type f -print 2>/dev/null)
+	fi
+	git -C "$TMP/ignore" -c core.excludesFile=/dev/null check-ignore -q -- "$1" 2>/dev/null
+}
+# extra_line <files...>: "files" line, with the files that the subject does not ask for
+extra_line() {
+	local f bad=() later=()
+	for f in "$@"; do
+		if tracked "$f"; then bad+=("$f")
+		elif ! ignored "$f"; then later+=("$f"); fi
+	done
+	if [ ${#bad[@]} -eq 0 ]; then line_ok "files" "(only the requested files)"
+	else
+		line_warn "files" "${#bad[@]} file(s) committed in git but not requested by the subject:"
+		for f in "${bad[@]:0:8}"; do note "$f"; done
+		[ ${#bad[@]} -gt 8 ] && note "… (${#bad[@]} files in total)"
+		note "git rm --cached ${bad[0]}   (\"submit only the files requested\")"
+	fi
+	if [ ${#later[@]} -gt 0 ]; then
+		[ ${#later[@]} -gt 5 ] && later=("${later[@]:0:5}" "… (${#later[@]} in total)")
+		tip "not requested by the subject, do not push: ${later[*]}"
+	fi
+	return 0
+}
+# caches_line: __pycache__ / .mypy_cache are normal on your disk, not in git
+caches_line() {
+	local c
+	[ $IN_GIT -eq 1 ] || return 0
+	mapfile -t c < <(git -C "$DIR" -c core.quotePath=false ls-files 2>/dev/null \
+		| grep -oE '^(.*/)?(__pycache__|\.mypy_cache)/' | sort -u)
+	[ ${#c[@]} -eq 0 ] && return 0
+	line_warn "caches" "cache folder(s) committed in git: ${c[*]:0:5}"
+	note "git rm -r --cached ${c[0]}   then add __pycache__/ and .mypy_cache/ to .gitignore"
+}
 
 # ----------------------------- Execution tools ------------------------------ #
 # run_py <stdin file> <pt.py arguments...> → RC, $TMP/out, $TMP/err
@@ -697,32 +872,41 @@ has_module() { ( cd "$TMP" && env -u PYTHONPATH python3 -c "import $1" ) > /dev/
 
 # Results of one test line
 # (after a timeout, the other tests of the same line are skipped)
-t_begin() { T_FAILS=(); T_WARNS=(); T_N=0; T_INFO=""; T_TIMEOUT=0; }
+t_begin() {
+	T_FAILS=(); T_WARNS=(); T_FREE=(); T_NOTES=(); T_N=0; T_INFO=""; T_NOTE=""; T_SKIP=""
+	T_TIMEOUT=0; T_STOP=0
+}
 t_fail() { T_FAILS+=("$1"); }
+# t_free <text>: a difference that the subject allows (a dim remark, not a warning)
+t_free() { T_FREE+=("$1"); }
 t_warn() { T_WARNS+=("$1"); }
 t_ok() { [ ${#T_FAILS[@]} -eq 0 ]; }
 # t_end <label>: OK, or KO with at most 6 messages; warnings give a "!!" line
 t_end() {
 	local m i=0
-	if t_ok; then
-		if [ ${#T_WARNS[@]} -gt 0 ]; then
-			line_warn "$1" "${T_WARNS[0]}"
-			for m in "${T_WARNS[@]:1:4}"; do note "$m"; done
-			[ ${#T_WARNS[@]} -gt 5 ] && note "… (${#T_WARNS[@]} warnings in total)"
-			[ -n "$T_INFO" ] && note "$T_INFO"
-		else
-			line_ok "$1" "${T_INFO:-($T_N tests)}"
-		fi
-		return
+	if t_ok && [ -n "$T_SKIP" ]; then
+		line_skip "$1" "$T_SKIP"
+	elif ! t_ok; then
+		line_ko "$1"
+		distinct "${T_FAILS[@]}"
+		for m in "${DIST[@]}"; do
+			i=$((i + 1))
+			if [ $i -gt 6 ]; then note "… (${#T_FAILS[@]} errors in total)"; break; fi
+			msg "$m"
+		done
+		distinct "${T_WARNS[@]}"
+		for m in "${DIST[@]:0:2}"; do wmsg "$m"; done
+		[ -n "$T_INFO" ] && note "$T_INFO"
+		[ -n "$T_NOTE" ] && note "$T_NOTE"
+	elif [ ${#T_WARNS[@]} -gt 0 ]; then
+		show_warns "$1"
+		[ -n "$T_INFO" ] && note "$T_INFO"
+	else
+		line_ok "$1" "${T_INFO:-($T_N tests)}"
+		show_free
 	fi
-	line_ko "$1"
-	for m in "${T_FAILS[@]}"; do
-		i=$((i + 1))
-		if [ $i -gt 6 ]; then msg "… (${#T_FAILS[@]} errors in total)"; break; fi
-		msg "$m"
-	done
-	for m in "${T_WARNS[@]:0:2}"; do note "also: $m"; done
-	[ -n "$T_INFO" ] && note "$T_INFO"
+	for m in "${T_NOTES[@]}"; do note "$m"; done
+	return 0
 }
 
 # t_exec <folder> <python test code>
@@ -742,6 +926,7 @@ t_exec() {
 			OK$'\t'*) T_N=$((T_N + 1)); n=$((n + 1)) ;;
 			FAIL$'\t'*) T_N=$((T_N + 1)); n=$((n + 1)); t_fail "${l#FAIL$'\t'}" ;;
 			WARN$'\t'*) t_warn "${l#WARN$'\t'}" ;;
+			FREE$'\t'*) t_free "${l#FREE$'\t'}" ;;
 		esac
 	done < "$TMP/out"
 	[ $n -eq 0 ] && t_fail "the test crashed: $(tail -1 "$TMP/err" | cut -c1-120)"
@@ -757,8 +942,8 @@ flake8_line() {
 	if [ -z "$out" ]; then line_ok "flake8" "${opts:+(${opts[*]})}"
 	else
 		line_ko "flake8"
-		head -4 <<< "$out" | cut -c1-120 | while IFS= read -r l; do msg "$l"; done
-		[ "$(wc -l <<< "$out")" -gt 4 ] && msg "… ($(wc -l <<< "$out") errors in total)"
+		head -4 <<< "$out" | cut -c1-220 | while IFS= read -r l; do msg "$l"; done
+		[ "$(wc -l <<< "$out")" -gt 4 ] && note "… ($(wc -l <<< "$out") errors in total)"
 		grep -q '__init__.py:.*F401' <<< "$out" \
 			&& note "__init__.py: list the names you expose in __all__ (usual convention)"
 	fi
@@ -785,8 +970,8 @@ mypy_line() {
 		line_ok "mypy" "$([ -n "$exp" ] && printf '(+ %d expected error(s), on purpose)' "$(grep -c . <<< "$exp")")"
 	else
 		line_ko "mypy"
-		head -4 <<< "$errs" | cut -c1-120 | while IFS= read -r l; do msg "$l"; done
-		[ "$(wc -l <<< "$errs")" -gt 4 ] && msg "… ($(wc -l <<< "$errs") errors in total)"
+		head -4 <<< "$errs" | cut -c1-220 | while IFS= read -r l; do msg "$l"; done
+		[ "$(wc -l <<< "$errs")" -gt 4 ] && note "… ($(wc -l <<< "$errs") errors in total)"
 	fi
 	[ -n "$ign" ] && note "ignored: $(grep -c . <<< "$ign") error(s) about packages not installed / without type stubs"
 }
@@ -799,7 +984,7 @@ hints_line() {
 	else
 		line_ko "type hints"
 		head -5 <<< "$out" | while IFS= read -r l; do msg "$l"; done
-		[ "$(wc -l <<< "$out")" -gt 5 ] && msg "… ($(wc -l <<< "$out") missing in total)"
+		[ "$(wc -l <<< "$out")" -gt 5 ] && note "… ($(wc -l <<< "$out") missing in total)"
 	fi
 }
 
@@ -863,12 +1048,9 @@ static_line() {
 		done < <(python3 -I "$PT" ast "$WORK/$f" "$calls" "$imps")
 	done
 	if [ ${#bad[@]} -eq 0 ] && [ ${#sp[@]} -eq 0 ]; then
-		if [ ${#soft[@]} -eq 0 ]; then line_ok "authorized" "($txt)"
-		else
-			line_warn "authorized" "not in the authorized list: ${soft[*]}"
-			note "authorized: $txt (built-in types like list[str] need no import since Python 3.9)"
-		fi
-		return
+		line_ok "authorized" "($txt)"
+		[ ${#soft[@]} -gt 0 ] && tip "not in the authorized list, usually accepted for type hints: ${soft[*]}"
+		return 0
 	fi
 	line_ko "authorized"
 	[ ${#bad[@]} -gt 0 ] && msg "forbidden: ${bad[*]:0:6}"
@@ -906,7 +1088,7 @@ t_script() {
 			return 1
 		fi
 		grep -qE "$det" <<< "$all" \
-			|| t_warn "python3 $s: shows an error, but not the expected $what: ${e:-$(grep -m1 -E "$re" <<< "$all" | cut -c1-100)}"
+			|| t_warn "python3 $s: shows the error ${e:-$(grep -m1 -E "$re" <<< "$all" | cut -c1-160)}; expected an $what"
 	fi
 	# essential strings (typographic quotes accepted)
 	sed "s/[‘’]/'/g" "$TMP/out" > "$TMP/outn"
@@ -921,8 +1103,8 @@ t_script() {
 		[ -s "$TMP/got" ] && [ -n "$(tail -c1 "$TMP/got")" ] && printf '\n' >> "$TMP/got"
 		cp "$TMP/got" "$TMP/out"
 	fi
-	d=$(python3 -I "$PT" diff "$TMP/exp" "$TMP/out")
-	[ -n "$d" ] && t_warn "python3 $s: different from the subject example: $d"
+	d=$(python3 -I "$PT" diff "$TMP/exp" "$TMP/out" example)
+	[ -n "$d" ] && t_free "not the text of the example (allowed): $d"
 	return 0
 }
 
@@ -1023,7 +1205,7 @@ script_line() {
 	t_begin
 	t_script "$WORK" "$1" "$2" "$3" "$4"
 	if [ -n "$4" ]; then T_INFO="(python3 $1: the expected error is shown)"
-	else T_INFO="(python3 $1: exit status 0, output as in the subject)"; fi
+	else T_INFO="(python3 $1: exit status 0, expected text shown)"; fi
 	t_ok && [ ${#T_WARNS[@]} -eq 0 ] || T_INFO=""
 	t_end "$1"
 }
@@ -1107,7 +1289,7 @@ EOF
 	# import styles (static)
 	t_begin
 	if style ft_alembic_0.py "the subject asks for the 'import ...' structure" import elements; then
-		has_from elements && t_warn "ft_alembic_0.py: uses 'from elements import ...' too ('import ...' structure expected)"
+		has_from elements && t_warn "ft_alembic_0.py: also uses 'from elements import ...'; expected only 'import elements'"
 	fi
 	if [ "$MOD" = 06 ]; then
 		style ft_alembic_1.py "the subject asks for the 'from ... import ...' structure" from elements
@@ -1115,7 +1297,7 @@ EOF
 		style ft_alembic_3.py "the subject asks for the 'from ... import ...' structure" from alchemy.elements
 		style ft_alembic_5.py "the subject asks for 'from alchemy import ...'" from alchemy \
 			&& ! has_from alchemy create_air \
-			&& t_warn "ft_alembic_5.py: create_air is not imported with 'from alchemy import create_air'"
+			&& t_warn "ft_alembic_5.py: does not import create_air from alchemy; expected 'from alchemy import create_air'"
 	fi
 	if style "$hidden" "the subject asks for 'import alchemy'" import alchemy; then
 		others=""
@@ -1123,7 +1305,7 @@ EOF
 			IFS='|' read -r k l t v m n <<< "$x"
 			[[ $m == alchemy.* ]] || { [ "$k" = from ] && [ "$m" = alchemy ]; } && others+="line $l "
 		done
-		[ -n "$others" ] && t_warn "$hidden: other imports of alchemy (${others% }): create_earth must be reached only through 'import alchemy'"
+		[ -n "$others" ] && t_warn "$hidden: other imports of alchemy (${others% }); expected only 'import alchemy' (this is why create_earth cannot be reached)"
 	fi
 	t_end "import styles"
 
@@ -1204,8 +1386,8 @@ if alchemy is not None:
         check_text("alchemy.heal()", heal, HEAL)
         p = imp("alchemy.potions")
         if p is not None and heal is not getattr(p, "healing_potion", None):
-            warn("alchemy.heal is not alchemy.potions.healing_potion: a "
-                 "package alias is usually the same function")
+            free("alchemy.heal is another function than healing_potion (an alias is "
+                 "usually the same one: from .potions import healing_potion as heal)")
     if hasattr(alchemy, "create_earth"):
         fail("import alchemy; alchemy.create_earth exists: it must stay hidden")
 EOF
@@ -1218,7 +1400,7 @@ EOF
 	if [ "$MOD" = 06 ]; then
 		if style ft_distillation_1.py "the subject asks for the 'import alchemy' structure" import alchemy; then
 			python3 -I "$PT" idents "$WORK/ft_distillation_1.py" | grep -qx heal \
-				|| t_warn "ft_distillation_1.py: does not use the heal alias (alchemy.heal())"
+				|| t_warn "ft_distillation_1.py: never uses heal; expected alchemy.heal() (the alias of healing_potion)"
 		fi
 	fi
 	t_end "styles: distillation"
@@ -1283,7 +1465,7 @@ EOF
 			for x in "${IMPS[@]}"; do
 				IFS='|' read -r k l t v m n <<< "$x"
 				if [[ $m == alchemy.* ]] || { [ "$k" = from ] && [ "$m" = alchemy ]; }; then
-					t_warn "ft_transmutation_2.py: line $l imports $m${n:+ ($n)}: the subject asks for the alchemy module only"
+					t_warn "ft_transmutation_2.py: line $l imports $m${n:+ ($n)}; expected only 'import alchemy'"
 				fi
 			done
 		fi
@@ -1342,8 +1524,8 @@ for ing, good in cases:
                 and ("INVALID" in g) != good, desc="a string that " + exp)
     if good and ing == "Earth, wind and fire" and isinstance(got, str) \
             and got != "Earth, wind and fire - VALID":
-        warn("validate_ingredients(%s) returns %s; the subject example shows "
-             "\"Earth, wind and fire - VALID\"" % (rep(ing), rep(got)))
+        free("validate_ingredients(): not the text of the example (allowed): %s / example: "
+             "\"Earth, wind and fire - VALID\"" % rep(got))
 rec = get(sb, "light_spell_record", "light_spellbook.py")
 want = "Spell recorded: Fantasy (Earth, wind and fire - VALID)"
 got = check('light_spell_record("Fantasy", "Earth, wind and fire")', rec, None,
@@ -1352,8 +1534,8 @@ got = check('light_spell_record("Fantasy", "Earth, wind and fire")', rec, None,
             and "recorded" in g.lower() and "VALID" in g and "INVALID" not in g,
             desc="a string with Fantasy, recorded and VALID (example: %s)" % rep(want))
 if isinstance(got, str) and got != want and "recorded" in got.lower():
-    warn('light_spell_record("Fantasy", "Earth, wind and fire") returns %s; '
-         "the subject example shows %s" % (rep(got), rep(want)))
+    free("light_spell_record(): not the text of the example (allowed): %s / example: %s"
+         % (rep(got), rep(want)))
 check('light_spell_record("Sunrise", "FIRE")', rec, None, args=("Sunrise", "FIRE"),
       pred=lambda g: isinstance(g, str) and "Sunrise" in g and "recorded" in g.lower()
       and "INVALID" not in g, desc="a recorded spell (FIRE is a light ingredient)")
@@ -1381,9 +1563,9 @@ EOF
 		t_begin
 		T_N=2
 		python3 -I "$PT" idents "$WORK/$GR/light_validator.py" | grep -qxE 'light_spell_allowed_ingredients|light_spellbook' \
-			|| t_warn "light_validator.py never uses the spellbook (light_spell_allowed_ingredients): the subject says the validator needs the spellbook"
+			|| t_warn "light_validator.py never uses the spellbook; expected a call to light_spell_allowed_ingredients() (\"the allowed ingredients from the spellbook\")"
 		python3 -I "$PT" idents "$WORK/$GR/light_spellbook.py" | grep -qxE 'validate_ingredients|light_validator' \
-			|| t_warn "light_spellbook.py never uses validate_ingredients(): the decision must come from the validator"
+			|| t_warn "light_spellbook.py never uses the validator; expected a call to validate_ingredients() to accept or reject the spell"
 		T_INFO="(how the cycle is avoided: $kind)"
 		t_end "light: dependencies"
 	fi
@@ -1472,7 +1654,7 @@ EOF
 		T_N=$((T_N + 1))
 		if has_import alchemy.grimoire || has_from alchemy.grimoire || has_from alchemy grimoire; then :
 		elif has_import alchemy.grimoire.light_spellbook || has_from alchemy.grimoire.light_spellbook; then
-			t_warn "ft_kaboom_0.py: imports light_spellbook directly; the subject asks to access the grimoire package"
+			t_warn "ft_kaboom_0.py: imports light_spellbook directly; expected an access through the package (import alchemy.grimoire)"
 		else
 			t_fail "ft_kaboom_0.py: no import of the grimoire package (import alchemy.grimoire / from alchemy.grimoire import ...)"
 		fi
@@ -1492,56 +1674,42 @@ EOF
 		"" "raise:ImportError (circular import):ImportError|circular|partially initiali:circular|partially initiali"
 }
 
-# git: is the module folder in a git repository? tracked <path>: is it committed?
-IN_GIT=0
-command -v git > /dev/null 2>&1 && git -C "$DIR" rev-parse --is-inside-work-tree > /dev/null 2>&1 && IN_GIT=1
-tracked() { [ $IN_GIT -eq 1 ] && [ -n "$(git -C "$DIR" ls-files -- "$1" 2>/dev/null | head -1)" ]; }
 
 # ------------------------------- Submission --------------------------------- #
 # submission <KO for venv/.env 0|1> <expected files...>
 submission() {
-	local strict=$1 f extra="" bad=() v
+	local strict=$1 f extra=() bad=() later=() v
 	shift
 	declare -A EXPECTED=()
 	for f in "$@"; do EXPECTED[$f]=1; done
 	section "Submission"
 	while IFS= read -r f; do
 		f=${f#./}
-		[ -n "${EXPECTED[$f]}" ] || extra+="$f "
+		[ -n "${EXPECTED[$f]}" ] || extra+=("$f")
 	done < <(cd "$DIR" && find . \( -name .git -o -name __pycache__ -o -name .mypy_cache -o -name .env \) -prune -o -type f -print 2>/dev/null \
 		| grep -vE '^\./(\.gitignore|.*/poetry\.lock)$' | while IFS= read -r f; do
 			for v in "${VENV_DIRS[@]}"; do [[ $f == "$v"/* ]] && continue 2; done
 			printf '%s\n' "$f"
 		done | sort)
-	if [ -z "$extra" ]; then line_ok "files" "(only the requested files)"
-	else
-		line_warn "files" "files that are not in the subject's tree:"
-		note "$(cut -c1-300 <<< "${extra% }")"
-	fi
+	extra_line "${extra[@]}"
 	# virtual environments and .env files
-	for v in "${VENV_DIRS[@]}"; do
-		if tracked "$v"; then bad+=("${v#./}/ (virtual environment, committed in git)")
-		elif [ $IN_GIT -eq 1 ] && git -C "$DIR" check-ignore -q "$v" 2>/dev/null; then :
-		else bad+=("${v#./}/ (virtual environment: do not push it, add it to .gitignore)"); fi
-	done
 	while IFS= read -r f; do
 		f=${f#./}
-		if tracked "$f"; then bad+=("$f (secrets, committed in git)")
-		elif [ $IN_GIT -eq 1 ] && git -C "$DIR" check-ignore -q "$f" 2>/dev/null; then :
-		else bad+=("$f (secrets: do not push it)"); fi
-	done < <(cd "$DIR" && find . -name .git -prune -o -name .env -type f -print 2>/dev/null)
+		if [ -z "$f" ]; then continue; fi
+		if tracked "$f"; then bad+=("$f")
+		elif ignored "$f"; then :
+		else later+=("$f"); fi
+	done < <(printf '%s\n' "${VENV_DIRS[@]}"
+		cd "$DIR" && find . -name .git -prune -o -name .env -type f -print 2>/dev/null)
 	if [ ${#bad[@]} -eq 0 ]; then
 		line_ok "venv / .env" "(none submitted)"
-	elif [ "$strict" = 1 ] && [[ "${bad[*]}" == *"committed in git"* ]]; then
-		line_ko "venv / .env"
-		for f in "${bad[@]}"; do msg "$f"; done
 	else
-		line_warn "venv / .env" "${bad[0]}"
-		for f in "${bad[@]:1}"; do note "$f"; done
+		if [ "$strict" = 1 ]; then line_ko "venv / .env"; msg "committed in git: ${bad[*]}"
+		else line_warn "venv / .env" "committed in git: ${bad[*]}"; fi
+		note "git rm -r --cached ${bad[0]}   then add it to .gitignore (a virtual environment or secrets must stay local)"
 	fi
-	if [ -n "$(cd "$DIR" && find . -name __pycache__ -o -name .mypy_cache 2>/dev/null | head -1)" ]; then
-		line_warn "caches" "__pycache__ / .mypy_cache folders found: do not push them"
-	fi
+	[ ${#later[@]} -gt 0 ] && tip "no .gitignore excludes ${later[*]}: do not push it"
+	caches_line
 }
 
 # ================================== Parts =================================== #

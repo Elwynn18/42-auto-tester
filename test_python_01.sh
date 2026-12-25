@@ -82,13 +82,72 @@ export PYTHONDONTWRITEBYTECODE=1 PYTHONIOENCODING=utf-8 PYTHONUTF8=1
 N_OK=0; N_KO=0; N_SKIP=0; N_WARN=0
 
 lbl() { printf "%s%*s" "$1" $(( ${#1} < 22 ? 22 - ${#1} : 0 )) ""; }
-section() { printf "\n${B}== %s ==${N}\n" "$1"; }
+section() { N_WORDING=0; printf "\n${B}== %s ==${N}\n" "$1"; }
 line_ok() { printf "  %s ${G}OK${N}%s\n" "$(lbl "$1")" "${2:+ ${D}$2${N}}"; N_OK=$((N_OK + 1)); }
 line_ko() { printf "  %s ${R}KO${N}\n" "$(lbl "$1")"; N_KO=$((N_KO + 1)); }
-line_warn() { printf "  %s ${Y}!!${N} %s\n" "$(lbl "$1")" "$2"; N_WARN=$((N_WARN + 1)); }
+# show_msg <mark> <text>: "<what happened>; expected <...>" is shown on two lines
+show_msg() {
+	local a=$2 b=""
+	if [[ $a == *"; expected "* ]]; then b=${a#*"; expected "}; a=${a%%"; expected "*}; fi
+	printf "%s %s\n" "$1" "$a"
+	[ -n "$b" ] && printf "        ${G}expected:${N} %s\n" "$b"
+	return 0
+}
+line_warn() { show_msg "  $(lbl "$1") ${Y}!!${N}" "$2"; N_WARN=$((N_WARN + 1)); }
 line_skip() { printf "  %s ${D}-- %s${N}\n" "$(lbl "$1")" "$2"; N_SKIP=$((N_SKIP + 1)); }
-msg() { printf "      ${R}✗${N} %s\n" "$1"; }
+msg() { show_msg "      ${R}✗${N}" "$1"; }
+wmsg() { show_msg "      ${Y}!!${N}" "$1"; }
 note() { printf "      ${D}%s${N}\n" "$1"; }
+# tip <text>: a remark under an OK line (nothing to fix)
+tip() { printf "      ${D}· %s${N}\n" "$1"; }
+
+# distinct <messages...> → DIST: each message once. In "<test>: <message>", the
+# test does not count: the same remark on 10 tests is shown once, for the first one.
+distinct() {
+	local m k i
+	local -A at=()
+	local cnt=()
+	DIST=()
+	for m in "$@"; do
+		k="x${m#*: }"
+		i=${at["$k"]}
+		if [ -n "$i" ]; then cnt[i]=$((cnt[i] + 1))
+		else at["$k"]=${#DIST[@]}; DIST+=("$m"); cnt+=(0); fi
+	done
+	for i in "${!DIST[@]}"; do
+		[ "${cnt[i]}" -eq 0 ] && continue
+		m=${DIST[i]}; k=" (same thing in ${cnt[i]} other test(s))"
+		if [[ $m == *"; expected "* ]]; then DIST[i]="${m%%"; expected "*}$k; expected ${m#*"; expected "}"
+		else DIST[i]+=$k; fi
+	done
+}
+# show_warns <label>: "!!" line(s) of T_WARNS
+show_warns() {
+	local m
+	distinct "${T_WARNS[@]}"
+	line_warn "$1" "${DIST[0]}"
+	for m in "${DIST[@]:1:4}"; do wmsg "$m"; done
+	[ ${#DIST[@]} -gt 5 ] && note "… (${#DIST[@]} warnings in total)"
+	return 0
+}
+# show_free: remarks of T_FREE under an OK line. A different wording is shown only
+# twice per exercise: it is allowed, one or two examples are enough.
+N_WORDING=0
+show_free() {
+	local m i=0
+	[ ${#T_FREE[@]} -eq 0 ] && return 0
+	distinct "${T_FREE[@]}"
+	for m in "${DIST[@]}"; do
+		if [[ $m == *"not the text of the example"* ]]; then
+			[ $N_WORDING -ge 2 ] && continue
+			N_WORDING=$((N_WORDING + 1))
+		fi
+		tip "$m"
+		i=$((i + 1))
+		[ $i -ge 2 ] && break
+	done
+	return 0
+}
 
 # Exercises to test
 EXS=(0 1 2 3 4 5 6)
@@ -128,7 +187,7 @@ import types
 ROOT = os.path.realpath(os.environ.get("PT_ROOT", "."))
 
 
-def short(s, n=70):
+def short(s, n=100):
     out = ""
     for c in s:
         if c == "\n":
@@ -143,6 +202,89 @@ def short(s, n=70):
             out += c
     return out if len(out) <= n else out[:n] + "…"
 
+def around(s, i, n=100):
+    """s on one line; when it is long, only the part around its character i"""
+    if len(s) <= n or i < n * 2 // 3:
+        return short(s, n)
+    return "…" + short(s[i - n // 3:], n)
+
+
+def two(got, exp, n=100):
+    """(got, exp), both cut around their first difference so that it is visible"""
+    i = 0
+    while i < min(len(got), len(exp)) and got[i] == exp[i]:
+        i += 1
+    return around(got, i, n), around(exp, i, n)
+
+
+def line_diff(exp, got):
+    """first difference between two texts, in plain words ("" if there is none)"""
+    if exp == got:
+        return ""
+    if not got:
+        return 'prints nothing; expected "%s"' % short(exp)
+    el, gl = exp.splitlines(keepends=True), got.splitlines(keepends=True)
+    i = 0
+    while i < len(el) and i < len(gl) and el[i] == gl[i]:
+        i += 1
+    at = "line %d: " % (i + 1)
+    if i >= len(gl):
+        return 'the output stops after line %d; expected one more line: "%s"' \
+            % (i, short(el[i].rstrip("\n")))
+    if i >= len(el):
+        if not "".join(gl[i:]).strip():
+            return "extra blank line at the end (line %d)" % (i + 1)
+        return 'extra output at the end, line %d: "%s"' % (i + 1, short("".join(gl[i:])))
+    g, e = gl[i].rstrip("\r\n"), el[i].rstrip("\r\n")
+    if g == e:
+        if gl[i] == g:
+            return at + 'no newline at the end of "%s"' % around(g, len(g))
+        if el[i] == e:
+            return at + 'extra newline after "%s"' % around(g, len(g))
+        return at + "the line endings differ (\\r\\n / \\n)"
+    if not g.strip() and i + 1 < len(gl) and gl[i + 1] == el[i]:
+        return at + 'extra blank line before "%s"' % short(e)
+    if not e.strip() and i + 1 < len(el) and el[i + 1] == gl[i]:
+        return at + 'missing blank line before "%s"' % short(g)
+    if g and e.startswith(g) and g[-1] in " :":
+        return at + 'stops after "%s"; expected "%s" right after it, on the same line' \
+            % (around(g, len(g)), short(e[len(g):]))
+    why = ""
+    if g.split() == e.split():
+        why = " (only the spaces differ)"
+    elif g.lower() == e.lower():
+        why = " (only the capital letters differ)"
+    a, b = two(g, e)
+    return at + '"%s"; expected "%s"%s' % (a, b, why)
+
+
+def loose(line):
+    """a line without its layout: spaces, capital letters, typographic quotes"""
+    line = line.replace("\u2019", "'").replace("\u2018", "'")
+    return "".join(line.split()).lower()
+
+
+def example_diff(exp, got):
+    """first difference with an example output whose wording is free: the
+    layout (blank lines, spaces, line breaks, capital letters) does not count"""
+    if loose(exp) == loose(got):
+        return ""
+    el = [x.strip() for x in exp.splitlines() if x.strip()]
+    gl = [x.strip() for x in got.splitlines() if x.strip()]
+    i = j = 0
+    while i < len(el) and j < len(gl):
+        e, g = loose(el[i]), loose(gl[j])
+        if e != g and j + 1 < len(gl) and e == g + loose(gl[j + 1]):
+            j += 1      # the same text on two lines (input() prompt)
+        elif e != g and i + 1 < len(el) and g == e + loose(el[i + 1]):
+            i += 1
+        elif e != g:
+            return '"%s" / example: "%s"' % two(gl[j], el[i])
+        i, j = i + 1, j + 1
+    if i < len(el):
+        return 'no line like "%s"' % short(el[i])
+    return 'extra line "%s"' % short(gl[j]) if j < len(gl) else ""
+
 
 def summary(e):
     loc = ""
@@ -150,7 +292,7 @@ def summary(e):
         if os.path.realpath(fr.filename).startswith(ROOT + os.sep):
             loc = "%s:%s" % (os.path.basename(fr.filename), fr.lineno)
             break
-    m = short(str(e), 90)
+    m = short(str(e), 160)
     s = type(e).__name__ + (": " + m if m else "")
     return s + (" (" + loc + ")" if loc else "")
 
@@ -166,29 +308,13 @@ def load(path):
     return mod
 
 
-def diff_text(exp, got):
-    if exp == got:
-        return ""
-    el = exp.splitlines(keepends=True)
-    gl = got.splitlines(keepends=True)
-    i = 0
-    while i < len(el) and i < len(gl) and el[i] == gl[i]:
-        i += 1
-    if not got:
-        return 'prints nothing; expected "%s"' % short(exp)
-    if i >= len(gl):
-        return 'output stops after line %d; expected next: "%s"' % (i, short(el[i]))
-    if i >= len(el):
-        return 'extra output at line %d: "%s"' % (i + 1, short("".join(gl[i:])))
-    return 'line %d: "%s"; expected "%s"' % (i + 1, short(gl[i]), short(el[i]))
-
-
-def cmd_diff(exp_path, got_path):
+def cmd_diff(exp_path, got_path, mode=""):
+    """prints the first difference (mode "example": the layout does not count)"""
     with open(exp_path, encoding="utf-8", errors="replace", newline="") as f:
         exp = f.read()
     with open(got_path, encoding="utf-8", errors="replace", newline="") as f:
         got = f.read()
-    d = diff_text(exp, got)
+    d = example_diff(exp, got) if mode == "example" else line_diff(exp, got)
     if d:
         print(d)
     return 1 if d else 0
@@ -358,6 +484,12 @@ def warn(text):
     res("W", text)
 
 
+def free(text):
+    """a difference that the subject allows: shown as a remark, never a warning"""
+    if text:
+        res("R", text)
+
+
 def info(text):
     res("I", text)
 
@@ -366,7 +498,7 @@ def done(text):
     res("T", text)
 
 
-def q(s, n=70):
+def q(s, n=160):
     return '"%s"' % short(str(s), n)
 
 
@@ -636,9 +768,9 @@ def calls_of(r, name, cls=None):
 
 
 def differs(text, out, exp):
-    """'<call> prints ...: line 2: "..."; the example shows "..."' (first difference)"""
-    d = diff_text(exp, out).replace("; expected", "; the example shows")
-    return "%s: %s" % (text, d)
+    """remark about a wording different from the example ("" if it is the same)"""
+    d = example_diff(exp, out)
+    return "%s: not the text of the example (allowed): %s" % (text, d) if d else ""
 
 
 def program(r):
@@ -653,13 +785,11 @@ def example(r, exp):
     if r.exc is not None:
         skip("the program does not run (see above)")
     res("N")
-    d = diff_text(exp, r.out)
-    if not d:
+    d = differs(r.prog, r.out, exp)
+    if d:
+        free(d)
+    else:
         done("(same as the subject example)")
-        return True
-    warn("differs from the subject example: " + d)
-    info("(the subject only gives an example: check the differences by hand)")
-    return False
 
 
 def cmd_snip(path, code):
@@ -695,8 +825,61 @@ elif python3 -m mypy --version > /dev/null 2>&1; then MYPY=(python3 -m mypy); fi
 # ----------------------------- Work on a copy ------------------------------- #
 WORK="$TMP/work"
 mkdir -p "$WORK"
-tar -C "$DIR" --exclude=.git --exclude=__pycache__ --exclude=.mypy_cache -cf - . | tar -C "$WORK" -xf -
+tar -C "$DIR" --exclude=.git --exclude=__pycache__ --exclude=.mypy_cache -cf - . | tar -C "$WORK" -xmf -
 export PT_ROOT="$WORK" PT_EXC="$TMP/exc" PT_RES="$TMP/res"
+
+# ------------------------- What is really submitted ------------------------- #
+# Only what is (or could be) in your repository matters: files that git ignores
+# are never reported. Outside a git repository, your .gitignore files are used.
+HAS_GIT=0; IN_GIT=0
+command -v git > /dev/null 2>&1 && HAS_GIT=1
+[ $HAS_GIT -eq 1 ] && git -C "$DIR" rev-parse --is-inside-work-tree > /dev/null 2>&1 && IN_GIT=1
+# tracked <path>: is it committed (or added)?
+tracked() { [ $IN_GIT -eq 1 ] && [ -n "$(git -C "$DIR" ls-files -- "$1" 2>/dev/null | head -1)" ]; }
+# ignored <path>: does a .gitignore exclude it?
+ignored() {
+	local g
+	[ $HAS_GIT -eq 1 ] || return 1
+	if [ $IN_GIT -eq 1 ]; then git -C "$DIR" check-ignore -q -- "$1" 2>/dev/null; return; fi
+	if [ ! -d "$TMP/ignore/.git" ]; then
+		mkdir -p "$TMP/ignore"
+		git -C "$TMP/ignore" init -q > /dev/null 2>&1 || return 1
+		while IFS= read -r g; do
+			mkdir -p "$TMP/ignore/$(dirname "$g")" && cp "$DIR/$g" "$TMP/ignore/$g"
+		done < <(cd "$DIR" && find . -name .git -prune -o -name .gitignore -type f -print 2>/dev/null)
+	fi
+	git -C "$TMP/ignore" -c core.excludesFile=/dev/null check-ignore -q -- "$1" 2>/dev/null
+}
+# extra_line <files...>: "files" line, with the files that the subject does not ask for
+extra_line() {
+	local f bad=() later=()
+	for f in "$@"; do
+		if tracked "$f"; then bad+=("$f")
+		elif ! ignored "$f"; then later+=("$f"); fi
+	done
+	if [ ${#bad[@]} -eq 0 ]; then line_ok "files" "(only the requested files)"
+	else
+		line_warn "files" "${#bad[@]} file(s) committed in git but not requested by the subject:"
+		for f in "${bad[@]:0:8}"; do note "$f"; done
+		[ ${#bad[@]} -gt 8 ] && note "… (${#bad[@]} files in total)"
+		note "git rm --cached ${bad[0]}   (\"submit only the files requested\")"
+	fi
+	if [ ${#later[@]} -gt 0 ]; then
+		[ ${#later[@]} -gt 5 ] && later=("${later[@]:0:5}" "… (${#later[@]} in total)")
+		tip "not requested by the subject, do not push: ${later[*]}"
+	fi
+	return 0
+}
+# caches_line: __pycache__ / .mypy_cache are normal on your disk, not in git
+caches_line() {
+	local c
+	[ $IN_GIT -eq 1 ] || return 0
+	mapfile -t c < <(git -C "$DIR" -c core.quotePath=false ls-files 2>/dev/null \
+		| grep -oE '^(.*/)?(__pycache__|\.mypy_cache)/' | sort -u)
+	[ ${#c[@]} -eq 0 ] && return 0
+	line_warn "caches" "cache folder(s) committed in git: ${c[*]:0:5}"
+	note "git rm -r --cached ${c[0]}   then add __pycache__/ and .mypy_cache/ to .gitignore"
+}
 
 # ----------------------------- Execution tools ------------------------------ #
 # run_py <stdin file> <pt.py arguments...> → RC, $TMP/out, $TMP/err, EXC
@@ -713,32 +896,41 @@ run_py() {
 
 # Results of one test line
 # (after a timeout, the other tests of the same line are skipped)
-t_begin() { T_FAILS=(); T_WARNS=(); T_NOTES=(); T_N=0; T_INFO=""; T_SKIP=""; T_TIMEOUT=0; }
+t_begin() {
+	T_FAILS=(); T_WARNS=(); T_FREE=(); T_NOTES=(); T_N=0; T_INFO=""; T_NOTE=""; T_SKIP=""
+	T_TIMEOUT=0; T_STOP=0
+}
 t_fail() { T_FAILS+=("$1"); }
+t_warn() { T_WARNS+=("$1"); }
+# t_free <text>: a difference that the subject allows (a dim remark, not a warning)
+t_free() { T_FREE+=("$1"); }
 t_ok() { [ ${#T_FAILS[@]} -eq 0 ]; }
 # t_end <label>: OK, KO (✗ lines), !! (warnings only) or -- (skipped)
 t_end() {
 	local m i=0
 	if t_ok && [ -n "$T_SKIP" ] && [ $T_N -eq 0 ]; then
 		line_skip "$1" "$T_SKIP"
-		return
-	fi
-	if t_ok && [ ${#T_WARNS[@]} -eq 0 ]; then
-		line_ok "$1" "${T_INFO:-($T_N tests)}"
-	elif t_ok; then
-		line_warn "$1" "${T_WARNS[0]}"
-		for m in "${T_WARNS[@]:1:5}"; do note "!! $m"; done
-	else
+	elif ! t_ok; then
 		line_ko "$1"
-		for m in "${T_FAILS[@]}"; do
+		distinct "${T_FAILS[@]}"
+		for m in "${DIST[@]}"; do
 			i=$((i + 1))
-			if [ $i -gt 6 ]; then msg "… (${#T_FAILS[@]} errors in total)"; break; fi
+			if [ $i -gt 6 ]; then note "… (${#T_FAILS[@]} errors in total)"; break; fi
 			msg "$m"
 		done
-		for m in "${T_WARNS[@]:0:3}"; do note "!! $m"; done
+		distinct "${T_WARNS[@]}"
+		for m in "${DIST[@]:0:2}"; do wmsg "$m"; done
+		[ -n "$T_INFO" ] && note "$T_INFO"
+		[ -n "$T_NOTE" ] && note "$T_NOTE"
+	elif [ ${#T_WARNS[@]} -gt 0 ]; then
+		show_warns "$1"
+		[ -n "$T_INFO" ] && note "$T_INFO"
+	else
+		line_ok "$1" "${T_INFO:-($T_N tests)}"
+		show_free
 	fi
 	for m in "${T_NOTES[@]}"; do note "$m"; done
-	[ -n "$T_SKIP" ] && note "$T_SKIP"
+	return 0
 }
 
 # t_snip <file> [code prefix] <<'PY' ... PY
@@ -755,7 +947,8 @@ t_snip() {
 		case $k in
 			N) T_N=$((T_N + 1)) ;;
 			F) t_fail "$m" ;;
-			W) T_WARNS+=("$m") ;;
+			W) t_warn "$m" ;;
+			R) t_free "$m" ;;
 			I) T_NOTES+=("$m") ;;
 			T) T_INFO=$m ;;
 			S) T_SKIP=$m ;;
@@ -785,8 +978,8 @@ flake8_line() {
 	if [ -z "$out" ]; then line_ok "flake8"
 	else
 		line_ko "flake8"
-		head -4 <<< "$out" | cut -c1-120 | while IFS= read -r l; do msg "$l"; done
-		[ "$(wc -l <<< "$out")" -gt 4 ] && msg "… ($(wc -l <<< "$out") errors in total)"
+		head -4 <<< "$out" | cut -c1-220 | while IFS= read -r l; do msg "$l"; done
+		[ "$(wc -l <<< "$out")" -gt 4 ] && note "… ($(wc -l <<< "$out") errors in total)"
 	fi
 }
 
@@ -798,8 +991,8 @@ mypy_line() {
 	if [ -z "$out" ]; then line_ok "mypy"
 	else
 		line_ko "mypy"
-		head -4 <<< "$out" | cut -c1-120 | while IFS= read -r l; do msg "$l"; done
-		[ "$(wc -l <<< "$out")" -gt 4 ] && msg "… ($(wc -l <<< "$out") errors in total)"
+		head -4 <<< "$out" | cut -c1-220 | while IFS= read -r l; do msg "$l"; done
+		[ "$(wc -l <<< "$out")" -gt 4 ] && note "… ($(wc -l <<< "$out") errors in total)"
 	fi
 }
 
@@ -815,7 +1008,7 @@ hints_line() {
 	else
 		line_ko "type hints"
 		for m in "${miss[@]:0:6}"; do msg "$m"; done
-		[ ${#miss[@]} -gt 6 ] && msg "… (${#miss[@]} functions in total)"
+		[ ${#miss[@]} -gt 6 ] && note "… (${#miss[@]} functions in total)"
 	fi
 }
 
@@ -849,7 +1042,7 @@ ex_files() {
 # Lines "structure" (requested classes, if __name__ == "__main__": block, code
 # outside classes / functions) and "authorized" (functions and imports).
 # main = 1: the main block is required and nothing may run outside it;
-# main = 0: code outside it is only a warning (it runs when the file is imported).
+# main = 0: code outside it is only a remark (it runs when the file is imported).
 # typing / __future__ imports are accepted (type hints are required).
 static_checks() {
 	local f=$1 calls=$2 label=$3 need=$4 base kind a b c main=0 cls=() top=() bad=() ko=() m
@@ -875,9 +1068,8 @@ static_checks() {
 		line_ko "structure"
 		for m in "${ko[@]:0:6}"; do msg "$m"; done
 	elif [ ${#top[@]} -gt 0 ]; then
-		line_warn "structure" "code outside classes and functions (it runs when the file is imported):"
-		for m in "${top[@]:0:4}"; do note "$m"; done
-		note "put your test code in an if __name__ == \"__main__\": block"
+		line_ok "structure" "(classes: ${cls[*]:-none})"
+		tip "line(s) $(printf '%s\n' "${top[@]}" | cut -d: -f2 | head -4 | tr '\n' ' ')run when the file is imported: if __name__ == \"__main__\": would avoid it (not required here)"
 	else
 		a=$(printf '%s, ' "${cls[@]}")
 		a="classes: ${a%, }"
@@ -922,8 +1114,8 @@ with open(FILE, encoding="utf-8") as f:
     src = f.read()
 miss = [v for v in ("name", "height", "age") if v not in bound_names(ast.parse(src))]
 if miss:
-    warn("no variable named %s (subject: \"store the plant information in simple "
-         "variables: name, height, and age\")" % ", ".join(miss))
+    warn("no variable named %s; expected the simple variables name, height and age"
+         % ", ".join(miss))
 if not src.startswith("#!"):
     info("no shebang line: the evaluation will ask you to add one live "
          "(e.g. #!/usr/bin/env python3)")
@@ -936,14 +1128,11 @@ EX = ("=== Welcome to My Garden ===\nPlant: Rose\nHeight: 25cm\nAge: 30 days\n\n
 if r.exc is not None:
     skip("the program does not run (see above)")
 res("N")
-if r.out == EX:
-    done("(same as the subject example)")
-elif re.fullmatch(r"=== Welcome to My Garden ===\nPlant: .+\nHeight: \d+(\.\d+)?cm\n"
-                  r"Age: \d+ days\n\n=== End of Program ===\n", r.out):
+if re.fullmatch(r"=== Welcome to My Garden ===\nPlant: .+\nHeight: \d+(\.\d+)?cm\n"
+                r"Age: \d+ days\n\n=== End of Program ===\n", r.out):
     done("(format of the subject example)")
 else:
-    warn("differs from the subject example: " + diff_text(EX, r.out))
-    info("(no strict output check for this exercise: \"mimic the output display\")")
+    free(differs(r.prog, r.out, EX))
 PY
 	fi
 fi
@@ -967,8 +1156,8 @@ check(len(plants) >= 3, "%s creates %d Plant instance(s); expected at least 3 pl
 shows = calls_of(r, "show", P)
 shown = {id(c.obj) for c in shows}
 if len(shown) < 3 and callable(getattr(P, "show", None)):
-    warn("show() is called for %d plant(s) only: the plants should be displayed "
-         "with the show() method" % len(shown))
+    warn("%s calls show() for %d plant(s); expected at least 3: \"displays their information\""
+         % (r.prog, len(shown)))
 outs = {c.out for c in shows}
 if len(shows) >= 3:
     check(len(outs) >= 3, "the show() calls only print %d different text(s) (%s): "
@@ -1027,11 +1216,9 @@ bad = [c.out for c in calls_of(r, "show", P)
        if not re.fullmatch(r"\S.*: \d+(\.\d+)?cm, \d+ days old\n", c.out)]
 if r.out == EX:
     done("(same as the subject example)")
-elif not lines or lines[0] != "=== Garden Plant Registry ===":
-    warn('first line %s; the example shows "=== Garden Plant Registry ==="'
-         % q(lines[0] if lines else ""))
 elif bad:
-    warn('show() prints %s; the example shows "Rose: 25cm, 30 days old"' % q(bad[0]))
+    free("show(): not the text of the example (allowed): %s / example: "
+         "\"Rose: 25cm, 30 days old\"" % q(bad[0]))
 else:
     done("(format of the subject example)")
 PY
@@ -1050,7 +1237,7 @@ P = get_class("Plant")
 for m in ("grow", "age"):
     check(callable(getattr(P, m, None)), "class Plant has no %s() method" % m)
 if not callable(getattr(P, "show", None)):
-    warn("class Plant has no show() method (reuse your Plant class from exercise 1)")
+    warn("class Plant has no show() method; expected the Plant class of exercise 1, improved")
 PY
 
 		# The program: a week of growth, then the total increase
@@ -1067,16 +1254,15 @@ if grows:
         per.setdefault(id(c.obj), []).append(c)
     gl = max(per.values(), key=len)
     if len(gl) < 7:
-        warn("grow() is called %d time(s) for a plant: a week is 7 days "
-             "(fine if your grow() takes a number of days)" % len(gl))
+        free("grow() is called %d time(s) for a plant, the example 7 (one per day)" % len(gl))
     p = gl[0].obj
     keys = {k for c in gl for k, (x, y) in changed(c.before, c.after).items() if y > x}
     diffs = [attrs(p)[k] - gl[0].before[k] for k in keys
              if is_num(attrs(p).get(k)) and is_num(gl[0].before.get(k))]
     tail = "\n".join(r.out.splitlines()[-3:])
     if diffs and not any(abs(n - d) < 0.051 for n in nums_in(tail) for d in diffs):
-        warn("the end of the output (%s) does not show the growth of the week "
-             "(the plant grew by %s)" % (q(tail, 60), " or ".join("%g" % round(d, 2) for d in diffs)))
+        warn("the output ends with %s; expected the total increase of the week, %s"
+             % (q(tail, 80), " or ".join("%g" % round(d, 2) for d in diffs)))
 PY
 
 		# grow() and age() on a copy of a plant of the program
@@ -1103,7 +1289,7 @@ meth(p, "age")
 ups = {k: y - x for k, (x, y) in changed(b, attrs(p)).items() if y > x}
 check(ups, "%s changes no number attribute; expected the age to increase" % what(p))
 if ups and not any(abs(v - 1) < 1e-9 for v in ups.values()):
-    warn("%s: %s; the example ages 1 day per day"
+    free("%s: %s (the example ages 1 day per day)"
          % (what(p), ", ".join("%s +%g" % kv for kv in ups.items())))
 if up:
     k = up[0]
@@ -1128,15 +1314,10 @@ if r.exc is not None:
 res("N")
 lines = r.out.splitlines()
 days = [ln for ln in lines if re.fullmatch(r"=== Day \d+ ===", ln)]
-if not lines or lines[0] != "=== Garden Plant Growth ===":
-    warn('first line %s; the example shows "=== Garden Plant Growth ==="'
-         % q(lines[0] if lines else ""))
-elif len(days) != 7:
-    warn('%d "=== Day N ===" line(s); the example shows the 7 days of the week' % len(days))
-elif not re.fullmatch(r"Growth this week: \d+(\.\d+)?cm", lines[-1]):
-    warn('last line %s; the example shows "Growth this week: 5.6cm"' % q(lines[-1]))
-else:
+if len(days) == 7 and re.search(r"Growth this week: \d+(\.\d+)?cm", r.out):
     done("(format of the subject example)")
+else:
+    free("the example shows 7 days (\"=== Day 1 ===\"), then \"Growth this week: 5.6cm\"")
 PY
 	fi
 fi
@@ -1165,7 +1346,7 @@ for name, h, a in [("Rose", 25.0, 30), ("Oak", 200.0, 365), ("Cactus", 5.0, 90),
     if ok and isinstance(h, float) and out != exp and fmt is None:
         fmt = differs(what(p), out, exp)
 if fmt:
-    warn(fmt)
+    free(fmt)
 PY
 
 		# Two plants do not share their data
@@ -1193,8 +1374,8 @@ PY
 P = get_class("Plant")
 if not callable(getattr(P, "grow", None)) or not callable(getattr(P, "age", None)):
     res("N")
-    warn("class Plant has no grow() / age() method (improve your Plant class "
-         "from the previous exercises)")
+    warn("class Plant has no grow() / age() method; expected the Plant class of the "
+         "previous exercise, improved")
     raise Stop()
 p = make(P, "Rose", 25.0, 30)
 b = attrs(p)
@@ -1224,7 +1405,8 @@ if len(plants) >= 5:
           "\"varying characteristics\"" % (r.prog, len(plants), len(data)))
 shown = {id(c.obj) for c in calls_of(r, "show", P)}
 if len(shown) < 5:
-    warn("show() is called for %d plant(s): \"display all created plants\"" % len(shown))
+    warn("%s calls show() for %d plant(s); expected all of them (\"Display all created "
+         "plants\")" % (r.prog, len(shown)))
 PY
 
 		snip_line "output" "$F" <<'PY'
@@ -1243,8 +1425,7 @@ elif lines and lines[0] == "=== Plant Factory Output ===" and len(created) >= 5 
         and len(created) == len(lines) - 1:
     done("(format of the subject example)")
 else:
-    warn("differs from the subject example: " + diff_text(EX, r.out))
-    info("(the subject only gives an example: check the differences by hand)")
+    free(differs(r.prog, r.out, EX))
 PY
 	fi
 fi
@@ -1261,8 +1442,8 @@ P = get_class("Plant")
 for m in ("set_height", "set_age", "get_height", "get_age"):
     check(callable(getattr(P, m, None)), "class Plant has no %s() method" % m)
 if not callable(getattr(P, "show", None)):
-    warn("class Plant has no show() method (improve your Plant class "
-         "from the previous exercises)")
+    warn("class Plant has no show() method; expected the Plant class of the previous "
+         "exercise, improved")
 PY
 
 		# Getters / setters with valid values
@@ -1289,7 +1470,7 @@ for s, g in (("set_height", "get_height"), ("set_age", "get_age")):
     got = get(z, g)
     res("N")
     if got != 0:
-        warn("%s; z.%s() returns %r: 0 is not negative, it should probably be accepted"
+        warn("%s; z.%s() returns %r; expected 0, which is not negative"
              % (what(z), g, got))
 PY
 
@@ -1314,7 +1495,7 @@ for s, g, bad, keep, word in [("set_height", "get_height", -5, 15.0, "height"),
           % (what(p), g, got, keep))
     exp = "Rose: Error, %s can't be negative" % word
     if rr.out.strip() and exp not in rr.out and fmt is None:
-        fmt = "%s prints %s; the example shows %s" % (what(p), q(rr.out), q(exp))
+        fmt = differs(what(p), rr.out, exp)
 if callable(getattr(p, "show", None)):
     out = show(p)
     check(has_num(out, 15.0) and has_num(out, 10), "%s prints %s; expected 15.0 and 10 "
@@ -1322,10 +1503,9 @@ if callable(getattr(p, "show", None)):
 o = make(P, "Oak", 200.0, 365, var="o")
 rr = meth(o, "set_height", -1, need=False)
 if rr.exc is None and rr.out.strip() and not has_text(rr.out, "Oak") and fmt is None:
-    fmt = "%s prints %s; the example shows the plant name (\"Oak: Error, ...\")" \
-        % (what(o), q(rr.out))
+    fmt = "the example shows the name of the plant in the error message (\"Oak: Error, ...\")"
 if fmt:
-    warn(fmt)
+    free(fmt)
 PY
 
 		# Invalid values given to the constructor
@@ -1345,8 +1525,8 @@ for args, g, word in [(("Bad", -5.0, 10), "get_height", "height"),
     check(is_num(v) and v >= 0, "%s; p.%s() returns %r; expected %s that is not "
           "negative (a default value)" % (what(p), g, v, "an age" if word == "age" else "a height"))
     if not make.out.strip() and quiet is None:
-        quiet = "%s prints nothing: the subject asks for an error message " \
-                "for invalid values" % what(p)
+        quiet = "%s prints nothing; expected an error message (\"Print error messages " \
+                "from the class when invalid values are provided\")" % what(p)
 p = make(P, "Good", 1.0, 2)
 v = get(p, "get_height"), get(p, "get_age")
 check(v == (1.0, 2), "%s; get_height(), get_age() return %r, %r; expected 1.0, 2"
@@ -1362,7 +1542,7 @@ p = make(P, "Rose", 17.5, 11)
 for value, word in ((17.5, "height"), (11, "age")):
     ks = keys_with(p, value)
     if not ks:
-        warn("no attribute of p stores the %s %r (%s): check by hand that it is protected"
+        free("no attribute of p holds the %s %r as it is (%s): protection not tested"
              % (word, value, short(desc(p), 50)))
         continue
     for k in ks:
@@ -1374,8 +1554,8 @@ for value, word in ((17.5, "height"), (11, "age")):
                   "expected a protected attribute (_%s)" % (what(p), word, k, k))
 pub = [k for k in keys_with(p, "Rose") if not k.startswith("_")]
 if pub:
-    warn("the name is stored in the public attribute p.%s (\"prevent your class attributes "
-         "from being used directly\")" % pub[0])
+    warn("the name is stored in the public attribute p.%s; expected a protected one, like the "
+         "height and the age (_%s)" % (pub[0], pub[0]))
 PY
 
 		snip_line "program" "$F" <<'PY'
@@ -1385,7 +1565,8 @@ P = get_class("Plant", r.g)
 neg = [c for c in r.calls if c.name in ("set_height", "set_age")]
 check(neg, "%s never calls set_height() / set_age()" % r.prog)
 if not re.search("error", r.out, re.I):
-    warn("no error message in the output: the example shows rejected negative values")
+    warn("%s never shows an error message; expected a demonstration of a rejected negative "
+         "value" % r.prog)
 PY
 
 		snip_line "output" "$F" <<'PY'
@@ -1418,12 +1599,12 @@ for cn in SUBS:
     check(sup, "class %s never calls super(): expected to call the parent methods "
           "with super()" % cn)
     if "__init__" in ms and "__init__" not in sup:
-        warn("%s.__init__() does not call super().__init__(): common plant code "
-             "duplicated?" % cn)
+        warn("%s.__init__() does not call super().__init__(); expected the parent to "
+             "initialize the common attributes" % cn)
     for n in sorted(ms):
         if n in pm and n not in sup and not n.startswith("_"):
-            warn("%s.%s() overrides Plant.%s() without super(): common plant code "
-                 "duplicated?" % (cn, n, n))
+            warn("%s.%s() rewrites Plant.%s(); expected a call to super().%s() for the common "
+                 "part" % (cn, n, n, n))
 PY
 
 if wanted 5; then
@@ -1459,7 +1640,7 @@ check(isinstance(f, P), "%s is not a Plant" % what(f))
 ks = keys_with(f, "red")
 check(ks, "%s: no attribute of f stores the color \"red\" (%s)" % (what(f), short(desc(f), 50)))
 if ks and not any(k.lstrip("_") == "color" for k in ks):
-    warn("the color is stored in f.%s; the subject calls it color" % ks[0])
+    free("the color is stored in f.%s; the subject calls it color" % ks[0])
 base = show(make(P, "Rose", 15.0, 10, var="b"))
 out1 = show(f)
 check(base.strip() and base in out1, "%s prints %s; expected the standard Plant output "
@@ -1471,13 +1652,14 @@ out2 = show(f)
 check(out2 != out1 or attrs(f) != b0, "%s: bloom() changes nothing; expected the "
       "flower to bloom" % what(f))
 if out2 == out1:
-    warn("%s prints the same text before and after bloom()" % what(f))
+    warn("%s prints the same text before and after bloom(); expected a visible difference"
+         % what(f))
 e1 = base + " Color: red\n Rose has not bloomed yet\n"
 e2 = base + " Color: red\n Rose is blooming beautifully!\n"
 if out1 != e1:
-    warn(differs("f.show()", out1, e1))
+    free(differs("f.show()", out1, e1))
 elif out2 != e2:
-    warn(differs("f.bloom(); f.show()", out2, e2))
+    free(differs("f.bloom(); f.show()", out2, e2))
 g = make(Fl, "Tulip", 8.5, 3, "yellow", var="g")
 out = show(g)
 check(has_text(out, "Tulip") and has_text(out, "yellow") and not has_text(out, "red")
@@ -1498,7 +1680,7 @@ ks = keys_with(t, 5.0)
 check(ks, "%s: no attribute of t stores the trunk diameter 5.0 (%s)"
       % (what(t), short(desc(t), 50)))
 if ks and not any(k.lstrip("_") == "trunk_diameter" for k in ks):
-    warn("the trunk diameter is stored in t.%s; the subject calls it trunk_diameter" % ks[0])
+    free("the trunk diameter is stored in t.%s; the subject calls it trunk_diameter" % ks[0])
 base = show(make(P, "Oak", 200.0, 365, var="b"))
 out = show(t)
 check(base.strip() and base in out, "%s prints %s; expected the standard Plant output %s, "
@@ -1511,7 +1693,7 @@ if out != e:
     fmt = differs("t.show()", out, e)
 rr = meth(t, "produce_shade")
 if not rr.out.strip() and rr.ret is None:
-    warn("%s prints nothing and returns None: what does the shade look like?" % what(t))
+    warn("%s prints nothing and returns None; expected the shade to be described" % what(t))
 e = "Tree Oak now produces a shade of 200.0cm long and 5.0cm wide.\n"
 if rr.out.strip() and rr.out != e and fmt is None:
     fmt = differs("t.produce_shade()", rr.out, e)
@@ -1523,7 +1705,7 @@ rr = meth(u, "produce_shade")
 if rr.out.strip() and not (has_text(rr.out, "Pine") or has_num(rr.out, 12.5)) and fmt is None:
     fmt = "%s prints %s: nothing about this tree (Pine, 12.5)?" % (what(u), q(rr.out))
 if fmt:
-    warn(fmt)
+    free(fmt)
 PY
 
 		snip_line "Vegetable" "$F" <<'PY'
@@ -1534,10 +1716,10 @@ ks = keys_with(v, "April")
 check(ks, "%s: no attribute of v stores the harvest season \"April\" (%s)"
       % (what(v), short(desc(v), 50)))
 if ks and not any(k.lstrip("_") == "harvest_season" for k in ks):
-    warn("the harvest season is stored in v.%s; the subject calls it harvest_season" % ks[0])
+    free("the harvest season is stored in v.%s; the subject calls it harvest_season" % ks[0])
 nk = [k for k, x in attrs(v).items() if "nutri" in k.lower() and is_num(x)]
 if not nk:
-    warn("no number attribute named nutritional_value in v (%s)" % short(desc(v), 50))
+    free("no number attribute named nutritional_value in v (%s)" % short(desc(v), 50))
 
 
 def nutri(text):
@@ -1587,7 +1769,7 @@ check(calls_of(r, "bloom", Fl), "%s never calls bloom(): \"make the flower bloom
 check(calls_of(r, "grow", V) and calls_of(r, "age", V), "%s never calls grow() and age() on "
       "a vegetable (its nutritional value must increase)" % r.prog)
 if not calls_of(r, "produce_shade", T):
-    warn("%s never calls produce_shade() (the example does)" % r.prog)
+    free("%s never calls produce_shade(), the example does" % r.prog)
 PY
 
 		snip_line "output" "$F" <<'PY'
@@ -1674,7 +1856,7 @@ for n, parent, m in (("Flower", P, "bloom"), ("Tree", P, "produce_shade"),
 for m in ("show", "grow", "age"):
     check(callable(getattr(P, m, None)), "class Plant has no %s() method" % m)
 if not isinstance(getattr(M, "Vegetable", None), type):
-    warn("no class Vegetable (\"enhance your classes from the previous exercise\")")
+    free("no class Vegetable (\"enhance your classes from the previous exercise\")")
 PY
 
 		snip_line "super()" "$F" "SUBS = ('Flower', 'Tree', 'Vegetable', 'Seed')" <<< "$SUPER_SNIP"
@@ -1711,11 +1893,11 @@ for n, exp in ((0, False), (1, False), (364, False), (366, True), (730, True), (
     got = answer(f, n)
     check(got is exp, "Plant.%s(%d) returns %r; expected %r" % (found, n, got, exp))
 if answer(f, 365) is not False:
-    warn("Plant.%s(365) returns %r: 365 days is exactly one year, not more"
+    warn("Plant.%s(365) returns %r; expected False: 365 days is exactly one year, not more"
          % (found, answer(f, 365)))
 ret, out, exc = capture(f, 30)
 if exc is None and ret is None:
-    warn("Plant.%s() prints the answer instead of returning it" % found)
+    free("Plant.%s() prints the answer instead of returning it" % found)
 p = make(P, "Rose", 15.0, 10)
 got = answer(getattr(p, found), 400)
 check(got is True, "%s; p.%s(400) returns %r; expected True (also callable on an instance)"
@@ -1752,9 +1934,7 @@ b = capture(getattr(P, found), *args)[0]
 check(b is not a, "%s returns the same object twice; expected a new plant each time" % text)
 out = show(a)
 check(out.strip() != "", "%s prints nothing" % what(a))
-if out != "Unknown plant: 0.0cm, 0 days old\n":
-    warn("%s prints %s; the example shows \"Unknown plant: 0.0cm, 0 days old\""
-         % (what(a), q(out)))
+free(differs(what(a), out, "Unknown plant: 0.0cm, 0 days old\n"))
 for g in ("get_height", "get_age"):
     if callable(getattr(a, g, None)):
         v = get(a, g)
@@ -1777,7 +1957,8 @@ if not st:
 k, s = st[0]
 res("N")
 if not k.startswith("_"):
-    warn("the statistics are stored in the public attribute p.%s" % k)
+    warn("the statistics are stored in the public attribute p.%s; expected a protected one (_%s)"
+         % (k, k))
 pub = [a for a in attrs(s) if not a.startswith("_")]
 check(not pub, "the statistics object (p.%s) has public attributes: %s; encapsulation is "
       "required (protected names, e.g. _%s)" % (k, ", ".join(pub), pub[0] if pub else ""))
@@ -1896,12 +2077,11 @@ check(pl.strip() and pl in out1, "%s prints %s; expected the standard Plant outp
       % (what(s), q(out1), q(pl)))
 check(has_text(out1, "yellow"), "%s prints %s; expected the color \"yellow\"" % (what(s), q(out1)))
 if fl not in out1:
-    warn("%s prints %s; expected the Flower output %s, then the seeds"
-         % (what(s), q(out1), q(fl)))
+    free("a Seed does not show the whole Flower text first, the example does")
 n1 = seeds(out1)
 check(n1 is not None, "%s prints %s; expected the number of seeds" % (what(s), q(out1)))
 if n1 not in (None, 0):
-    warn("%s prints %s: %d seeds before bloom(); the example shows 0" % (what(s), q(out1), n1))
+    free("%d seeds shown before bloom(), the example shows 0" % n1)
 meth(s, "grow")
 meth(s, "age")
 meth(s, "bloom")
@@ -1912,7 +2092,7 @@ check(n2 is not None and n2 > 0, "%s prints %s; expected a number of seeds great
 check(out2 != out1, "%s prints the same text as before bloom()" % what(s))
 e1 = fl + " Seeds: 0\n"
 if out1 != e1:
-    warn(differs("s.show()", out1, e1))
+    free(differs("s.show()", out1, e1))
 PY
 
 		snip_line "program" "$F" <<'PY'
@@ -1921,7 +2101,7 @@ program(r)
 for n in ("Flower", "Tree", "Seed"):
     c = r.g.get(n)
     if isinstance(c, type) and not instances(r, c):
-        warn("%s creates no %s (the example shows one)" % (r.prog, n))
+        free("%s creates no %s, the example does" % (r.prog, n))
 PY
 
 		snip_line "output" "$F" <<'PY'
@@ -1953,19 +2133,13 @@ if [ ${#WANTED[@]} -eq 0 ]; then
 		[ex3/ft_plant_factory.py]=1 [ex4/ft_garden_security.py]=1 [ex5/ft_plant_types.py]=1
 		[ex6/ft_garden_analytics.py]=1
 	)
-	extra=""
+	extra=()
 	while IFS= read -r f; do
 		f=${f#./}
-		[ -n "${EXPECTED[$f]}" ] || extra+="$f "
+		[ -n "${EXPECTED[$f]}" ] || extra+=("$f")
 	done < <(cd "$DIR" && find ./ex[0-9]* -type f ! -path '*/__pycache__/*' ! -path '*/.mypy_cache/*' 2>/dev/null | sort)
-	if [ -z "$extra" ]; then line_ok "files" "(only the requested files)"
-	else
-		line_warn "files" "files that are not requested (\"submit only the files requested\"):"
-		note "$extra"
-	fi
-	if [ -n "$(cd "$DIR" && find . -name __pycache__ -o -name .mypy_cache 2>/dev/null | head -1)" ]; then
-		line_warn "caches" "__pycache__ / .mypy_cache folders found: do not push them"
-	fi
+	extra_line "${extra[@]}"
+	caches_line
 fi
 
 printf "\n${B}Result:${N} ${G}%d OK${N}, ${R}%d KO${N}, ${Y}%d warning(s)${N}, ${D}%d skipped${N}\n" \

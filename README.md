@@ -196,8 +196,8 @@ Common to every Python tester:
 - **Every file:** exists and parses, `flake8`, `mypy` when the subject asks for type hints, a type hint on every parameter and return when they are required, and only the authorized functions and imports. The lists come from the "Authorized" line of each exercise and are applied strictly. Exception classes are always accepted.
 - **Structure:** code outside functions, and `if __name__ == "__main__":` blocks, are checked against what the subject asks: forbidden in Module 0, required in some later exercises.
 - **Behaviour:** every example of the subject is replayed, with many edge cases on top: empty input, boundaries, large values, unicode, invalid input that must be handled, and exceptions that must be raised or caught.
-- **KO vs `!!`:** a KO is given only for what the subject requires: names, values, behaviour, exceptions, and texts it imposes. When the subject only shows an *example* output whose wording is free, the essential content is checked (numbers, names, key words), and a different wording only gives a `!!` warning.
-- **Submission:** files that are not requested and `__pycache__` / `.mypy_cache` folders give a warning.
+- **KO vs `!!`:** a KO is given only for what the subject requires: names, values, behaviour, exceptions, and texts it imposes. When the subject only shows an *example* output whose wording is free, the essential content is checked (numbers, names, key words), and a different wording is an OK with a small remark (`·`), shown at most twice per exercise. Differences of layout only (spaces, blank lines, capital letters) are not shown. A `!!` is kept for a real point to fix or to check that the subject asks for, but that is not a clear failure.
+- **Submission:** files that are not requested and `__pycache__` / `.mypy_cache` folders give a warning only when they are committed in git. On your disk, an extra file that git does not ignore only gives a remark.
 - **Random output** is checked with rules that always hold, not with exact values.
 
 ### Module 0 (Growing Code) — `test_python_00.sh`
@@ -205,7 +205,7 @@ Common to every Python tester:
 - **Every exercise:** only the requested function (no code outside it, no `if __name__` block, no extra function), only the authorized functions (e.g. `str()` is not in the ex2 list).
 - **ex1 to ex5:** the prompts (`Enter length: `, …) and the output are compared exactly, with many inputs. The limits are tested: 60 / 61 days, 2 / 3 days.
 - **ex6:** the iterative version must use a loop, and the recursive version must call itself and use no loop (`for`, `while` or comprehension). Both are tested from 0 to 500 days.
-- **ex7:** the signature `(seed_type: str, quantity: int, unit: str) -> None`, mypy, every unit, and unknown units (`Unknown unit type`). If your capital letter is not the same as with `str.capitalize()` on words like `"cherry tomato"`, you get a warning.
+- **ex7:** the signature `(seed_type: str, quantity: int, unit: str) -> None`, mypy, every unit, and unknown units (`Unknown unit type`). If your capital letter is not the same as with `str.capitalize()` on words like `"cherry tomato"`, the line is still OK, with a remark.
 
 ### Module 1 (Code Cultivation) — `test_python_01.sh`
 
@@ -339,6 +339,15 @@ Result: 31 OK, 9 KO, 8 not done
 - **KO:** at least one test failed. The `✗` lines show the failing call, what you returned, what was expected, and where a crash or leak happened in your code (`file.c:line`).
 - **`--`:** skipped (function not written, tool not installed, …).
 - **`!!`** (not for libft): a warning to check by hand. It is not counted as a KO.
+- **`·`** (Python testers): a remark under an OK line, for something the subject allows. There is nothing to fix.
+
+The Python testers show what happened and what was expected on two lines. An error found by several tests is shown once, with the number of other tests:
+
+```
+  ft_plot_area           KO
+      ✗ ft_plot_area() with input "5", "3": line 1: "Enter length: Enter width:Plot area: 15" (same thing in 1 other test(s))
+        expected: "Enter length: Enter width: Plot area: 15"
+```
 
 The exit status is `0` when there is no KO, `1` otherwise. For `test_born2beroot.sh`, any wrong answer or an early stop gives `1`.
 
