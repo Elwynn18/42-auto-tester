@@ -1,6 +1,6 @@
 # 42 project testers
 
-Single-file Bash testers for 42 Common Core projects and the Python modules:
+Single-file Bash testers for 42 Common Core projects and the Python modules, plus a mock defense for Born2beRoot:
 
 | Script | Project | Run it from |
 | --- | --- | --- |
@@ -8,6 +8,8 @@ Single-file Bash testers for 42 Common Core projects and the Python modules:
 | `test_gnl.sh` | get_next_line | your `get_next_line` folder |
 | `test_ft_printf.sh` | ft_printf | your `ft_printf` folder |
 | `test_push_swap.sh` | push_swap | your `push_swap` folder |
+| `test_born2beroot.sh` | Born2beRoot (mock defense) | anywhere |
+| `test_a_maze_ing.sh` | A-Maze-ing | your `a_maze_ing` folder |
 | `test_python_00.sh` … `test_python_10.sh` | Python Modules 0 to 10 | your module folder |
 | `test_python_05bis.sh`, `test_python_06bis.sh` | Python Modules 5bis and 6bis | your module folder |
 
@@ -135,6 +137,50 @@ The output of `push_swap` is checked by a checker built into the script, so `che
 - **bonus:** your `checker` (OK / KO / Error, invalid operations), operations on empty or one-element stacks (they must do nothing), 200000 operations on stdin, and the output of your own `push_swap`.
 
 When a large input fails, its arguments are saved to `/tmp/push_swap_ko_N.txt`, and the report shows how to replay it.
+
+### Born2beRoot — `test_born2beroot.sh`
+
+```sh
+bash test_born2beroot.sh                   # asks for the language, the OS and the bonus
+bash test_born2beroot.sh fr debian         # no menu: French, Debian
+bash test_born2beroot.sh en rocky bonus    # with the bonus questions
+bash test_born2beroot.sh fr debian all     # every question (long)
+```
+
+This is not a tester but a mock defense, in English or French. It never runs a command on your machine or in your VM.
+
+- **Concepts:** 10 multiple choice questions, one per topic (VM, OS, AppArmor / SELinux, password policy, users and hostname, LVM, sudo, firewall, SSH, cron). The question is drawn at random for each topic and the answers are shuffled. Each answer is explained.
+- **Demonstrations:** 5 random tasks from the evaluation (change the hostname, open and close port 8080, stop `monitoring.sh` without modifying it, …). Do them in your VM, compare with the expected answer, and grade yourself.
+- **Bonus:** one more question and one more task.
+- **Report:** your score and the topics to revise. Type `q` to stop early, `?` when you do not know.
+
+The questions come from the subject and from public copies of the evaluation sheet, so the real one may differ.
+
+### A-Maze-ing — `test_a_maze_ing.sh`
+
+```sh
+bash ../test_a_maze_ing.sh                   # test everything (about 40 s)
+bash ../test_a_maze_ing.sh errors perfect    # only these parts
+```
+
+Parts: `submission makefile code errors config perfect default seed display package`.
+
+Activate your venv first: the program runs with the `python3` of your `PATH`, in a pseudo terminal, on a copy of your project. Nothing is installed or downloaded.
+
+- **submission:** README (first line, sections), `LICENSE.md`, `.gitignore`, a default configuration file, no venv in git.
+- **makefile:** `install`, `run`, `debug`, `clean`, `lint` and its mypy flags. `clean` is really run (on the copy); `install`, `run` and `debug` are only read with `make -n`.
+- **code:** flake8, mypy with the flags of the subject, type hints, docstrings.
+- **errors:** about 45 bad inputs (arguments, missing keys, syntax, sizes, coordinates, output path). Each one must give a message, with no traceback and no maze.
+- **config:** comments, keys in any order, no final newline, absolute paths, an output file that already exists. Spaces and empty lines are not in the subject: refusing them cleanly is only a warning.
+- **perfect / default:** mazes from 2x1 to 100x100. Each output file is checked: format, external walls, same wall on both sides, no isolated cell, no 3x3 open area, the "42", entry, exit, and a path that is valid **and** the shortest.
+  - `PERFECT=True`: no loop at all.
+  - `PERFECT=False`: at least 2 loops, open corners and centre, at most 2 dead-ends (the ones enclosed by the "42" do not count). These are the default limits of the `maze_analyzer.py` given with the subject. The bonus line checks that there is no dead-end at all.
+- **seed:** the same seed gives the same maze, another seed gives another one. The key is found in your config file or README.
+- **display:** the keys are found in your menu, then a new maze, the path, the colours, invalid inputs, quit, Ctrl-D and Ctrl-C are tried. What the screen looks like must be checked by eye.
+  - With MLX, the `mlx` package is replaced by a fake one with the same functions: no window is opened, the tester sends the keys and compares the images. The keys are read in the window, the terminal or your README. Menus used only with the mouse are not tested.
+- **package:** `mazegen-*.whl` / `.tar.gz` at the root, metadata, import outside the project, a class, same code as your sources, and a rebuild if `build` is installed.
+
+The tester has its own analyzer, with the same rules as the `maze_analyzer.py` given with the subject, plus the ones that script does not check (3x3 areas, borders, shortest path, …).
 
 ## The Python testers
 
@@ -294,7 +340,7 @@ Result: 31 OK, 9 KO, 8 not done
 - **`--`:** skipped (function not written, tool not installed, …).
 - **`!!`** (not for libft): a warning to check by hand. It is not counted as a KO.
 
-The exit status is `0` when there is no KO, `1` otherwise.
+The exit status is `0` when there is no KO, `1` otherwise. For `test_born2beroot.sh`, any wrong answer or an early stop gives `1`.
 
 ## Subjects
 
@@ -306,6 +352,8 @@ The tests follow these subject versions (the PDFs are kept locally and ignored b
 | get_next_line | 14.3 |
 | ft_printf | 12.1 |
 | push_swap | 1.2 |
+| Born2beRoot | 5.2 |
+| A-Maze-ing | 2.3 |
 | Python Module 0 — Growing Code | 3.0 |
 | Python Module 1 — Code Cultivation | 3.2 |
 | Python Module 2 — Garden Guardian | 3.0 |
